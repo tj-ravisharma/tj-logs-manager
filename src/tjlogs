@@ -11,6 +11,7 @@
 #   tjlogs config                                           show config (tokens masked)
 #   tjlogs watch on|off|status|log|urls                     Downloads watcher
 #   tjlogs watch folders | add DIR | remove DIR             folders the watcher watches
+#   tjlogs doctor [--offline]                               check setup, print fixes
 #   tjlogs update                                           reinstall from the source repo
 #   tjlogs --version                                        installed version
 #
@@ -80,6 +81,14 @@ case "$1" in
     exec "$PY" "$APP/tj_download.py" --list-runs ;;
   watch)
     shift; watch_cmd "$@" ;;
+  doctor)
+    shift
+    if ! "$PY" --which >/dev/null 2>&1; then
+      echo "❌ No usable Python 3.9+ found. Install it (python.org or 'brew install python'),"
+      echo "   then run 'tjlogs doctor' again. Nothing needs reinstalling."
+      exit 1
+    fi
+    exec "$PY" "$APP/doctor.py" "$@" ;;
   update)
     src="$(cat "$APP/SOURCE" 2>/dev/null)"
     if [ -z "$src" ] || [ ! -f "$src/install.sh" ]; then
@@ -91,6 +100,6 @@ case "$1" in
   -v|--version|version)
     echo "tjlogs $(cat "$APP/VERSION" 2>/dev/null || echo unknown)" ;;
   *)
-    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
     [ -z "$1" ] || [ "$1" = "-h" ] || [ "$1" = "--help" ] || exit 1 ;;
 esac

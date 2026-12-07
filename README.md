@@ -46,6 +46,7 @@ the watcher's state, and leaves the watcher OFF if you turned it off.
 | `tjlogs config` | Show settings, where each token is and when it expires |
 | `tjlogs watch on\|off\|status\|log\|urls` | Control and inspect the watcher |
 | `tjlogs watch folders` / `add DIR` / `remove DIR` | Folders the watcher watches |
+| `tjlogs doctor` | Check the whole setup and print a fix for each problem |
 | `tjlogs update` | Reinstall from this repo |
 | `tjlogs --version` | Installed version |
 
@@ -171,6 +172,15 @@ token like a password and clear it (`tjlogs token clear`) when you are done.
   folder are skipped.
 
 ## Troubleshooting
+
+Start with `tjlogs doctor`. It checks the install, Python, the `tjlogs`
+command, `config.json`, each site's token (where it comes from and when it
+expires; the token is never shown), whether each site answers (no token is
+sent; `--offline` skips this), the watcher agent and its folders, macOS
+permission errors and failed zips in the last 7 days, and the watcher's state
+file. It changes nothing, and prints the command that fixes each problem. It
+exits with 1 if anything is broken.
+
 
 - **Nothing happens after a browser download:** check that the zip was saved
   directly in a watched folder (`tjlogs watch folders`). Then run

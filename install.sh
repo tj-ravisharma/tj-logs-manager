@@ -21,7 +21,7 @@ DOMAIN="gui/$(id -u)"
 
 # ── 1. Copy scripts ──────────────────────────────────────────────────────────
 mkdir -p "$APP" "$HOME/Library/LaunchAgents"
-for f in log_bucket_sorter.py watch_downloads.py tj_download.py run-python tjlogs; do
+for f in log_bucket_sorter.py watch_downloads.py tj_download.py doctor.py run-python tjlogs; do
   cp "$SRC/$f" "$APP/$f"
 done
 chmod +x "$APP/run-python" "$APP/tjlogs"
@@ -90,4 +90,4 @@ if [ -z "$SKIP_LAUNCHD" ]; then
 fi
 
 echo
-echo "Done. Run 'tjlogs' for all commands. Watcher URLs: tjlogs watch urls"
+echo "Done. Run 'tjlogs' for all commands, 'tjlogs doctor' to check the setup."
