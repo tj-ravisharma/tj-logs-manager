@@ -294,6 +294,21 @@ class DownloaderTest(unittest.TestCase):
         if t.ca_source() != "none":
             self.assertGreater(ctx.cert_store_stats()["x509_ca"], 0)
 
+    def test_relative_output_folder_downloads_and_formats(self):
+        # The default out_dir is "./logs": relative to where tjlogs is run.
+        self.write_config(out_dir="./logs")
+        cwd = os.getcwd()
+        os.chdir(self.d)
+        try:
+            code, out = self.run_main("-c", "REL1", clip=GOOD)
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(code, 0, out)
+        self.assertIn("format ok", out)
+        self.assertTrue((self.d / "logs" / "REL1.zip").is_file())
+        self.assertTrue((self.d / "logs" / "REL1 - Formatted Logs" / "Java Backend Logs").is_dir())
+        self.assertFalse((self.d / "logs" / "logs").exists())
+
     # ── parallel runs (#7) ───────────────────────────────────────────────────
 
     def test_parallel_record_run_loses_nothing(self):

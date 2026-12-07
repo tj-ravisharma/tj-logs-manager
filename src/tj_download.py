@@ -709,7 +709,7 @@ def format_zip(key, path: Path, args):
         return "skipped", f"already have '{out_dir.name}'"
     if path.suffix.lower() != ".zip":
         return "skipped", f"{path.name} is not a zip"
-    cmd = [sys.executable, str(SORTER), str(path), "--output-dir", str(out_dir)]
+    cmd = [sys.executable, str(SORTER), str(path.resolve()), "--output-dir", str(out_dir.resolve())]
     if getattr(args, "safe_names", False):
         cmd.append("--safe-names")
     r = subprocess.run(cmd, cwd=args.out, capture_output=True, text=True)
@@ -868,7 +868,8 @@ def main():
         return
 
     args.base_url = site_cfg["base_url"]
-    args.out = (args.out or default_out).expanduser()
+    # Absolute, so paths stay right for the sorter, which runs inside args.out.
+    args.out = (args.out or default_out).expanduser().resolve()
     args.workers = args.workers or int(cfg.get("workers", 3))
     do_format = cfg.get("format", True) and not args.no_format
     args.safe_names = args.safe_names or bool(cfg.get("safe_names", False))
