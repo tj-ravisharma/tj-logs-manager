@@ -27,6 +27,23 @@ make install
 
 From the installer zip: unzip it, then run `bash LogSorter-Installer/install.sh`.
 
+### Where things are
+
+The **install folder** holds the installed scripts and everything they write:
+`config.json`, `processed.json`, `runs.json` and the logs.
+
+- From the repo it is `app/` inside the repo (ignored by git), so the code
+  and its data stay in one folder.
+- From the installer zip it is `~/.log_bucket_sorter`.
+- `TJLOGS_APP=DIR bash install.sh` picks another folder. Settings, state and
+  logs are moved across, and the old folder goes to the Trash.
+
+Only these live outside it, because macOS needs them elsewhere:
+- `tjlogs` and `logwatch` on PATH (in `/opt/homebrew/bin`, or `/usr/local/bin`
+  or `~/.local/bin`). `tjlogs` is a link into the install folder.
+- `~/Library/LaunchAgents/com.user.logbucketsorter.plist`, the watcher's agent.
+- Tokens in the Keychain (service `tjlogs`).
+
 Running the installer again is safe. It keeps `config.json`, your tokens and
 the watcher's state, and leaves the watcher OFF if you turned it off.
 
@@ -63,7 +80,7 @@ you pass `-o DIR`. Keys already downloaded or formatted are skipped
 ### Finding runs and retrying failures
 
 Each run updates `_summary.csv` in its output folder and is recorded in
-`~/.log_bucket_sorter/runs.json`. The last 20 output folders are kept,
+`runs.json` in the install folder. The last 20 output folders are kept,
 newest first.
 
 ```
@@ -107,7 +124,7 @@ The Keychain keeps the token out of files, but any program running as you can
 still read it with `security find-generic-password -s tjlogs -w`. Treat the
 token like a password and clear it (`tjlogs token clear`) when you are done.
 
-## Settings: `~/.log_bucket_sorter/config.json`
+## Settings: `config.json` in the install folder
 
 ```json
 {
@@ -229,7 +246,7 @@ state files.
 ```bash
 tjlogs watch off
 rm ~/Library/LaunchAgents/com.user.logbucketsorter.plist
-rm -rf ~/.log_bucket_sorter
+rm -rf ~/code/tj-log-tools/app     # or ~/.log_bucket_sorter for a zip install
 rm "$(command -v tjlogs)" "$(command -v logwatch)"
 security delete-generic-password -s tjlogs -a tripjack
 security delete-generic-password -s tjlogs -a qa
