@@ -1,93 +1,142 @@
-LOG SORTER + BULK DOWNLOADER + DOWNLOADS WATCHER  (macOS)
-==========================================================
+# tj-log-tools
 
-What it does
-  1. tjlogs dl  - bulk-downloads probe logs ("Download All") for a list of keys
-                  from tripjack.com or qa.technogramsolutions.com, and formats
-                  each zip into "<key> - Formatted Logs" as soon as it arrives.
-  2. Watcher    - when a log .zip finishes downloading in the browser into
-                  ~/Downloads from one of these URLs:
-                    - tripjack.com/jsp/probe/downloadAll
-                    - qa.technogramsolutions.com/jsp/probe/downloadAll
-                  (or, for incognito downloads where no URL is saved, when the
-                  file name holds a TJ/TJS ticket id) it creates
-                  "<zip_name> - Formatted Logs" next to the zip and shows a
-                  notification. Copying or renaming a zip does not trigger it.
+Tools for probe logs on macOS:
 
-Install
-  1. Unzip this folder anywhere.
-  2. Open Terminal and run:
-       bash ~/Downloads/LogSorter-Installer/install.sh
-     (change the path to where you unzipped it)
-  Needs Python 3.10 or newer (python.org installer or "brew install python").
+- **`tjlogs dl`** bulk-downloads "Download All" logs for a list of keys from
+  tripjack.com or qa.technogramsolutions.com, and formats each zip into
+  `<key> - Formatted Logs` as soon as it arrives.
+- **Downloads watcher**: when a log zip finishes downloading in the browser
+  into `~/Downloads`, it is formatted automatically next to the zip.
+- **`log_bucket_sorter.py`** (`tjlogs fmt`): the formatter. It sorts logs into
+  Java Backend, JS Node and per-supplier folders, ordered by time, with
+  pretty-printed JSON and XML.
 
-Bulk download
-  tjlogs dl TJS11120000135982 TJ1101198030147      tripjack.com (default)
-  tjlogs dl --qa TJS11120000135982                   qa.technogramsolutions.com
-  tjlogs dl -f keys.txt                              keys from a file
-  tjlogs dl -f sheet.csv --column "booking key"      keys from one CSV column
-      Column name is matched ignoring case and extra spaces. Comma, semicolon,
-      tab and pipe separated files work. Empty cells and duplicates are skipped.
-      A .csv with a header row and no --column is refused, so header names
-      are never sent as keys.
-  tjlogs dl -c KEY...                                token from clipboard
-  Output goes to ./logs (current folder); change with -o DIR.
-  Already downloaded / formatted keys are skipped (use --overwrite to redo).
-  Results are kept in <output>/_summary.csv (one row per key, with site and
-  time; later runs in the same folder update it).
+## Install
 
-Retry failed keys
-  tjlogs dl --retry-failed                 failed keys from ./logs/_summary.csv
-  tjlogs dl --retry-failed -o DIR          ... from DIR/_summary.csv
-  tjlogs dl --retry-failed path/to.csv     ... from that file (output = its folder)
-  Retries keys whose download failed or did not run, and keys whose
-  formatting failed (those are downloaded again too). The site is taken
-  from the summary; if failures span both sites, add --qa or --site tripjack.
-  Add -c if the run failed because the token expired.
-  Run "tjlogs dl -h" for all options.
+Needs Python 3.9 or newer. The newest Python found on the Mac is used, and a
+different one is picked automatically if it is upgraded or removed.
 
-Auth token (first match wins)
-  1. -c            the token you last copied. Saved once the site accepts it,
-                   so later runs work without -c.
-  2. environment   TJ_TOKEN_TRIPJACK / TJ_TOKEN_QA, else TJ_AUTH_TOKEN
-                   (or TJ_COOKIE: full Cookie header from the browser)
-  3. stored token  macOS Keychain (default): service "tjlogs", account = site.
-                   View or delete in Keychain Access (search "tjlogs").
-                   With "token_store": "file" in the config, tokens go in
-                   ~/.log_bucket_sorter/config.json instead (mode 600).
-                   Tokens found in the config file are moved to the Keychain
-                   automatically while the Keychain is in use.
-  4. hidden prompt
-  tjlogs token qa          save the copied token for QA without downloading
-  tjlogs token clear qa    delete the stored QA token
-  tjlogs config            show the config and where each token is (masked)
-  macOS may ask once whether "security" can use the Keychain: Always Allow.
+From the repo:
 
-Token expiry
-  If the token is a JWT, its expiry time is checked before any download:
-    expired       -> stops without sending a request (--ignore-expiry to try anyway)
-    expires soon  -> warning, then continues ("expiry_warn_minutes" in the
-                     config, default 15)
-  Each run prints "expires in ..." next to the token; "tjlogs config" shows
-  it for every stored token. Non-JWT tokens show "expiry unknown".
-  If a site wants the token as a cookie, set its "auth" to "cookie:<NAME>".
+```bash
+make install
+```
 
-Other commands (any folder)
-  tjlogs fmt FILE.zip            format one zip or folder
-  tjlogs watch on|off|status|log Downloads watcher (stays as set after reboot)
-  logwatch ...                   same as "tjlogs watch ..."
+From the installer zip: unzip it, then run `bash LogSorter-Installer/install.sh`.
 
-Change watcher URL list
-  Edit URL_PATTERNS at the top of ~/.log_bucket_sorter/watch_downloads.py.
-  Empty list = process every log zip, from any URL.
+Running the installer again is safe. It keeps `config.json`, your tokens and
+the watcher's state, and leaves the watcher OFF if you turned it off.
 
-If nothing happens after a browser download
-  Run "tjlogs watch log". If you see "Operation not permitted", open
-  System Settings > Privacy & Security > Full Disk Access, add the python3
-  shown at install time, then run "tjlogs watch off" and "tjlogs watch on".
+## Commands
 
-Uninstall
-  tjlogs watch off
-  rm ~/Library/LaunchAgents/com.user.logbucketsorter.plist
-  rm -rf ~/.log_bucket_sorter
-  rm "$(command -v tjlogs)" "$(command -v logwatch)"
+| Command | What it does |
+|---|---|
+| `tjlogs dl KEY...` | Download and format (tripjack.com by default) |
+| `tjlogs dl --qa KEY...` | Same, from qa.technogramsolutions.com |
+| `tjlogs dl -c KEY...` | Use the token you copied; it is saved once the site accepts it |
+| `tjlogs dl -f keys.txt` | Keys from a file |
+| `tjlogs dl -f sheet.csv --column "booking key"` | Keys from one CSV column (any case) |
+| `tjlogs dl --retry-failed` | Redo the keys that failed, from `_summary.csv` |
+| `tjlogs fmt FILE.zip` | Format one zip or folder |
+| `tjlogs token qa` / `tjlogs token clear qa` | Save the copied token / delete it |
+| `tjlogs config` | Show settings, where each token is and when it expires |
+| `tjlogs watch on\|off\|status\|log\|urls` | Control and inspect the watcher |
+| `tjlogs update` | Reinstall from this repo |
+| `tjlogs --version` | Installed version |
+
+Run `tjlogs dl -h` for every download option. Downloads go to `./logs` unless
+you pass `-o DIR`. Keys already downloaded or formatted are skipped
+(`--overwrite` redoes them).
+
+## Tokens
+
+The first match wins:
+
+1. `-c`: the token you copied.
+2. An environment variable: `TJ_TOKEN_TRIPJACK` / `TJ_TOKEN_QA`, else
+   `TJ_AUTH_TOKEN`, or `TJ_COOKIE` for a full Cookie header.
+3. The stored token: macOS Keychain, service `tjlogs`, account = site name.
+   With `"token_store": "file"` it is kept in `config.json` instead (mode 600).
+4. A hidden prompt.
+
+A token is stored only after the site returns a real log zip for it. If the
+token is a JWT, its expiry is checked before any request: an expired token
+stops the run (`--ignore-expiry` overrides), and one about to expire gives a
+warning. macOS may ask once whether `security` can use the Keychain; choose
+Always Allow.
+
+## Settings: `~/.log_bucket_sorter/config.json`
+
+```json
+{
+  "default_site": "tripjack",
+  "token_store": "keychain",
+  "out_dir": "./logs",
+  "workers": 3,
+  "format": true,
+  "expiry_warn_minutes": 15,
+  "watcher": {
+    "extra_url_patterns": [],
+    "match_any_url": false,
+    "name_fallback": true,
+    "max_failures": 3
+  },
+  "sites": {
+    "tripjack": {"base_url": "https://tripjack.com", "auth": "bearer"},
+    "qa": {"base_url": "https://qa.technogramsolutions.com", "auth": "bearer"}
+  }
+}
+```
+
+- **Sites:** if a site wants the token as a cookie, set its `"auth"` to
+  `"cookie:<NAME>"`.
+- **Watcher URLs:** each site's `<host>/jsp/probe/downloadAll` is accepted
+  automatically. Add other URL parts to `extra_url_patterns`. Check the list
+  with `tjlogs watch urls`.
+- **Incognito:** when the browser saves no source URL, `name_fallback` accepts
+  a zip whose name holds a TJ/TJS ticket id.
+- **Ignored zips:** copies and renames of zips already seen, and zips that did
+  not come from a browser, are skipped.
+- **Failures:** a zip that keeps failing is given up after `max_failures`
+  tries, with one notification.
+
+## Safety
+
+- The formatter only clears folders it created. They hold a hidden marker
+  file, or are recognised as output of an older version. It refuses any other
+  folder that has files.
+- Zip entries that would land outside the extract folder are skipped.
+
+## Troubleshooting
+
+- **Nothing happens after a browser download:** run `tjlogs watch log`. If it
+  shows "Operation not permitted", add the Python shown by
+  `tjlogs watch status` under System Settings > Privacy & Security > Full Disk
+  Access, then run `tjlogs watch off` and `tjlogs watch on`.
+- **Python not found:** install it from python.org or with
+  `brew install python`. Nothing needs reinstalling afterwards.
+
+## Development
+
+```bash
+make test       # all tests, newest Python
+make test39     # all tests on Apple's Python 3.9 (oldest supported)
+make install    # install / update this Mac
+make bundle     # dist/LogSorter-Installer.zip, built from the last commit
+```
+
+Tests use generated sample logs, a fake local server and a throwaway Keychain
+service, so they never touch real tokens or sites. Never commit real logs:
+they can hold customer data. `.gitignore` keeps out `config.json`, logs and
+state files.
+
+## Uninstall
+
+```bash
+tjlogs watch off
+rm ~/Library/LaunchAgents/com.user.logbucketsorter.plist
+rm -rf ~/.log_bucket_sorter
+rm "$(command -v tjlogs)" "$(command -v logwatch)"
+security delete-generic-password -s tjlogs -a tripjack
+security delete-generic-password -s tjlogs -a qa
+```
