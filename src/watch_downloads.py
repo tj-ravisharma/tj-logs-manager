@@ -7,7 +7,7 @@ changes (default: ~/Downloads; only the folder itself, not its subfolders).
 For every new, fully downloaded .zip that contains .txt files, it runs
 log_bucket_sorter.py and writes "<zip_name> - Formatted Logs" next to the zip.
 
-Settings come from ~/.log_bucket_sorter/config.json (shared with tjlogs dl):
+Settings come from config.json in the install folder (shared with tjlogs dl):
   sites.<name>.base_url        each site's "<host>/jsp/probe/downloadAll" URL
                                is accepted automatically
   watcher.extra_url_patterns   more URL substrings to accept
@@ -21,8 +21,8 @@ The watcher reads only these settings, never the tokens. If the file is
 missing or broken, built-in defaults are used.
 
 Files:
-  ~/.log_bucket_sorter/processed.json  - zips already handled
-  ~/.log_bucket_sorter/watcher.log     - run log, one line per zip
+  processed.json  - zips already handled        (both in the install folder:
+  watcher.log     - run log, one line per zip     the folder holding this script)
                                          (rotated at 1 MB, 2 old copies kept)
 
   --init                mark every zip already in the watched folders as processed
@@ -51,7 +51,8 @@ from urllib.parse import urlsplit
 HOME          = os.path.expanduser("~")
 DOWNLOADS     = os.path.join(HOME, "Downloads")
 SORTER        = os.path.join(os.path.dirname(os.path.abspath(__file__)), "log_bucket_sorter.py")
-STATE_DIR     = os.path.join(HOME, ".log_bucket_sorter")
+# Settings, state and logs live next to the installed scripts.
+STATE_DIR     = os.environ.get("TJLOGS_HOME", os.path.dirname(os.path.abspath(__file__)))
 STATE_FILE    = os.path.join(STATE_DIR, "processed.json")
 LOG_FILE      = os.path.join(STATE_DIR, "watcher.log")
 CONFIG_PATH   = os.environ.get("TJLOGS_CONFIG", os.path.join(STATE_DIR, "config.json"))

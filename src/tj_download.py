@@ -15,7 +15,7 @@ Token, first match wins:
                           (or TJ_COOKIE: a full Cookie header copied from the browser)
   3. stored token         macOS Keychain (service "tjlogs", account = site) when
                           "token_store" is "keychain" (the default on macOS),
-                          else sites.<site>.token in ~/.log_bucket_sorter/config.json
+                          else sites.<site>.token in config.json (install folder)
   4. hidden prompt
 
 Each zip is formatted right after it downloads, into "<key> - Formatted Logs".
@@ -50,8 +50,9 @@ from urllib.parse import urlsplit
 
 APP_DIR = Path(__file__).resolve().parent
 SORTER = APP_DIR / "log_bucket_sorter.py"
+# Settings live next to the installed scripts (same folder as the watcher's).
 CONFIG_PATH = Path(os.environ.get("TJLOGS_CONFIG",
-                                  Path.home() / ".log_bucket_sorter" / "config.json"))
+                                  Path(os.environ.get("TJLOGS_HOME", APP_DIR)) / "config.json"))
 
 KEYCHAIN_SERVICE = os.environ.get("TJLOGS_KEYCHAIN_SERVICE", "tjlogs")
 SAFE_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")

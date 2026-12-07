@@ -1,7 +1,7 @@
 # tj-log-tools
 #   make test      run all tests (newest Python found by run-python)
 #   make test39    run all tests on Apple's Python 3.9 (oldest supported)
-#   make install   install / update ~/.log_bucket_sorter, commands and watcher
+#   make install   install / update app/ (in this repo), commands and watcher
 #   make bundle    build dist/LogSorter-Installer.zip from the last commit
 #   make version   write VERSION from git
 

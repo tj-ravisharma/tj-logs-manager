@@ -1,7 +1,10 @@
 #!/bin/bash
 # Installs (or updates) the log tools for the current user:
-#   ~/.log_bucket_sorter/   scripts, config.json, watcher state and logs
-#   tjlogs, logwatch        commands on PATH (links into ~/.log_bucket_sorter)
+#   install folder          scripts, config.json, watcher state and logs:
+#                             <repo>/app            when run from the git repo
+#                             ~/.log_bucket_sorter  when run from the installer zip
+#                             (TJLOGS_APP=DIR picks another folder)
+#   tjlogs, logwatch        commands on PATH (links into the install folder)
 #   launchd agent           watcher for ~/Downloads (and any folders added with
 #                           "tjlogs watch add DIR")
 #
@@ -14,10 +17,30 @@ set -e
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SRC="$ROOT/src"
-APP="$HOME/.log_bucket_sorter"
+OLD_APP="$HOME/.log_bucket_sorter"
+if [ -n "$TJLOGS_APP" ]; then APP="$TJLOGS_APP"
+elif [ -d "$ROOT/.git" ]; then APP="$ROOT/app"
+else APP="$OLD_APP"; fi
 LABEL="com.user.logbucketsorter"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 DOMAIN="gui/$(id -u)"
+HAD_PLIST=0; [ -f "$PLIST" ] && HAD_PLIST=1
+WAS_ON=0; launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 && WAS_ON=1
+
+# ── 0. Moving from the old install folder: bring settings, state and logs ───
+if [ "$APP" != "$OLD_APP" ] && [ -d "$OLD_APP" ]; then
+  [ -z "$SKIP_LAUNCHD" ] && launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  mkdir -p "$APP"
+  for f in config.json processed.json runs.json watcher.log watcher.log.1 watcher.log.2 \
+           launchd.out.log launchd.err.log; do
+    if [ -f "$OLD_APP/$f" ] && [ ! -f "$APP/$f" ]; then cp -p "$OLD_APP/$f" "$APP/$f"; fi
+  done
+  # Keep the old folder in the Trash rather than deleting it outright.
+  trash="$HOME/.Trash/log_bucket_sorter-old-$(date +%Y%m%d-%H%M%S)"
+  mv "$OLD_APP" "$trash"
+  echo "✔ Moved settings, state and logs from ~/.log_bucket_sorter to $APP"
+  echo "  (old folder is in the Trash: $(basename "$trash"))"
+fi
 
 # ── 1. Copy scripts ──────────────────────────────────────────────────────────
 mkdir -p "$APP" "$HOME/Library/LaunchAgents"
@@ -62,8 +85,6 @@ echo "✔ Commands: $BIN/tjlogs, $BIN/logwatch"
 echo "✔ Config: $APP/config.json (your settings and tokens kept)"
 
 # ── 5. launchd agent: runs the watcher through run-python ────────────────────
-HAD_PLIST=0; [ -f "$PLIST" ] && HAD_PLIST=1
-WAS_ON=0; launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 && WAS_ON=1
 # Built from the watched folders in config.json (tjlogs watch add|remove DIR).
 "$APP/run-python" "$APP/watch_downloads.py" --write-plist
 plutil -lint "$PLIST" >/dev/null

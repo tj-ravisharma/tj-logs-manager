@@ -8,3 +8,9 @@ dist/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Installed copy, settings, state and logs (make install)
+app/
+old/
+runs.json
+*.lock

@@ -17,7 +17,13 @@
 #
 # Run "tjlogs dl -h" for all download options.
 
-APP="${TJLOGS_APP:-$HOME/.log_bucket_sorter}"
+# The install folder is where this script really lives (tjlogs on PATH is a link).
+self="$0"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+APP="${TJLOGS_APP:-$(cd "$(dirname "$self")" && pwd)}"
 PY="$APP/run-python"
 LABEL="com.user.logbucketsorter"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
