@@ -222,6 +222,72 @@ class DownloaderTest(unittest.TestCase):
         finally:
             del os.environ["TJ_AUTH_TOKEN"]
 
+    # ── run history (#8) ──────────────────────────────────────────────────────
+
+    def test_runs_are_recorded_newest_first_one_per_folder(self):
+        a, b = self.d / "a", self.d / "b"
+        self.run_main("-c", "K1", "-o", str(a), clip=GOOD)
+        self.run_main("K2", "-o", str(b))
+        self.run_main("K3", "-o", str(a))
+        runs = t.load_runs()
+        self.assertEqual([r["out"] for r in runs], [str(a.resolve()), str(b.resolve())])
+        self.assertEqual(runs[0]["ok"], 2)  # K1 and K3 in folder a
+        code, out = self.run_main("--list-runs")
+        self.assertIn(" 1  ", out)
+        self.assertIn("tripjack", out)
+
+    def test_retry_failed_from_another_folder_uses_latest_run_with_failures(self):
+        work = self.d / "ticket"
+        self.server.routes["MISS"] = (404, "text/plain", b"")
+        self.run_main("-c", "OK1", "MISS", "-o", str(work), clip=GOOD)
+        del self.server.routes["MISS"]
+        elsewhere = self.d / "elsewhere"
+        elsewhere.mkdir()
+        self.write_config()  # out_dir points at an empty folder
+        cfg = json.loads(t.CONFIG_PATH.read_text())
+        cfg["out_dir"] = str(elsewhere / "logs")
+        t.write_private_json(t.CONFIG_PATH, cfg)
+        code, out = self.run_main("--retry-failed")
+        self.assertEqual(code, 0, out)
+        self.assertIn("latest run with failures", out)
+        self.assertEqual(self.server.hits, ["MISS"])
+        self.assertTrue((work / "MISS.zip").exists())
+        self.assertEqual(t.load_runs()[0]["failed"], 0)
+
+    def test_run_n_picks_folder_and_site(self):
+        a, b = self.d / "a", self.d / "b"
+        self.server.routes["MISS"] = (404, "text/plain", b"")
+        os.environ["TJ_AUTH_TOKEN"] = GOOD
+        try:
+            self.run_main("--qa", "MISS", "-o", str(a))
+            self.run_main("OK1", "-o", str(b))
+            del self.server.routes["MISS"]
+            # Run 2 is folder a (qa); the current folder's summary has no failures.
+            code, out = self.run_main("--retry-failed", "--run", "2")
+        finally:
+            del os.environ["TJ_AUTH_TOKEN"]
+        self.assertEqual(code, 0, out)
+        self.assertIn("Using run 2", out)
+        self.assertIn("Site: qa", out)
+        self.assertEqual(self.server.hits, ["MISS"])
+
+    def test_nothing_to_retry_points_to_run_with_failures(self):
+        a, b = self.d / "a", self.d / "b"
+        self.server.routes["MISS"] = (404, "text/plain", b"")
+        os.environ["TJ_AUTH_TOKEN"] = GOOD
+        try:
+            self.run_main("MISS", "-o", str(a))
+            self.run_main("OK1", "-o", str(b))
+            code, out = self.run_main("--retry-failed", "-o", str(b))
+        finally:
+            del os.environ["TJ_AUTH_TOKEN"]
+        self.assertIn("Nothing to retry", out)
+        self.assertIn("--retry-failed --run 2", out)
+
+    def test_bad_run_number(self):
+        code, _ = self.run_main("--retry-failed", "--run", "5")
+        self.assertIn("No run 5", str(code))
+
     # ── keys from files ───────────────────────────────────────────────────────
 
     def test_keys_from_csv_column_any_case(self):

@@ -126,5 +126,85 @@ class WatcherScanTest(unittest.TestCase):
         self.assertIn("Gave up", self.notes[-1])
 
 
+class WatcherHousekeepingTest(unittest.TestCase):
+    """Short log lines, log rotation and state cleanup (#7)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.saved = {k: getattr(w, k) for k in
+                      ("DOWNLOADS", "STATE_DIR", "LOG_FILE", "MAX_LOG_BYTES", "notify")}
+        w.DOWNLOADS = os.path.join(d, "dl")
+        w.STATE_DIR = d
+        w.LOG_FILE = os.path.join(d, "watcher.log")
+        os.makedirs(w.DOWNLOADS)
+        w.notify = lambda title, msg: None
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(w, k, v)
+        self.tmp.cleanup()
+
+    def read_log(self):
+        with open(w.LOG_FILE, encoding="utf-8") as f:
+            return f.read()
+
+    def test_success_logs_one_line_with_counts(self):
+        z = make_log_zip(os.path.join(w.DOWNLOADS, "TJS1.zip"))
+        ok, _ = w.process(z)
+        self.assertTrue(ok)
+        text = self.read_log()
+        self.assertEqual(len(text.strip().splitlines()), 1, text)
+        self.assertIn("4 logs (Java Backend 2, JS Node 1, LH 1)", text)
+        self.assertNotIn("LOG BUCKETING", text)
+
+    def test_failure_logs_last_sorter_lines(self):
+        bad = os.path.join(w.DOWNLOADS, "TJS2.zip")
+        with open(bad, "w") as f:
+            f.write("not a zip")
+        ok, reason = w.process(bad)
+        self.assertFalse(ok)
+        self.assertIn("sorter output for TJS2.zip", self.read_log())
+        self.assertTrue(reason)
+
+    def test_rotation_keeps_two_old_copies(self):
+        w.MAX_LOG_BYTES = 10
+        for i in range(4):
+            with open(w.LOG_FILE, "w") as f:
+                f.write(f"generation {i} " * 5)
+            w.rotate_logs()
+        self.assertFalse(os.path.exists(w.LOG_FILE))
+        self.assertIn("generation 3", open(w.LOG_FILE + ".1").read())
+        self.assertIn("generation 2", open(w.LOG_FILE + ".2").read())
+        self.assertFalse(os.path.exists(w.LOG_FILE + ".3"))
+
+    def test_small_logs_are_not_rotated(self):
+        with open(w.LOG_FILE, "w") as f:
+            f.write("short")
+        w.rotate_logs()
+        self.assertTrue(os.path.exists(w.LOG_FILE))
+        self.assertFalse(os.path.exists(w.LOG_FILE + ".1"))
+
+    def test_prune_forgets_deleted_zips_but_keeps_ids_for_90_days(self):
+        kept = make_log_zip(os.path.join(w.DOWNLOADS, "kept.zip"))
+        gone = os.path.join(w.DOWNLOADS, "gone.zip")
+        state = {kept: "1:1", gone: "1:1", "fail:" + gone: ["1:1", 1],
+                 "q:KEPT": kept, "q:GONE": gone, "config_warned": "x"}
+        t0 = 1_000_000.0
+        self.assertEqual(w.prune_state(state, now=t0), 2)
+        self.assertNotIn(gone, state)
+        self.assertNotIn("fail:" + gone, state)
+        self.assertEqual(state["q:KEPT"], kept)
+        self.assertEqual(state["q:GONE"], {"path": gone, "gone": t0})
+        self.assertIn("config_warned", state)
+        # Still remembered after 89 days, so a copy is recognised...
+        w.prune_state(state, now=t0 + 89 * 86400)
+        self.assertIn("q:GONE", state)
+        self.assertEqual(w.q_path(state["q:GONE"]), gone)
+        # ...and forgotten after 91.
+        w.prune_state(state, now=t0 + 91 * 86400)
+        self.assertNotIn("q:GONE", state)
+
+
 if __name__ == "__main__":
     unittest.main()

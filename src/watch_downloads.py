@@ -20,7 +20,8 @@ missing or broken, built-in defaults are used.
 
 Files:
   ~/.log_bucket_sorter/processed.json  - zips already handled
-  ~/.log_bucket_sorter/watcher.log     - run log
+  ~/.log_bucket_sorter/watcher.log     - run log, one line per zip
+                                         (rotated at 1 MB, 2 old copies kept)
 
   --init         mark every zip already in Downloads as processed
   --show-config  print the settings in use
@@ -60,6 +61,9 @@ NAME_FALLBACK_RE = re.compile(r"\bTJS?\d{10,}\b")
 FRESH_DOWNLOAD_SECS = 120            # copy if created this long after download time
 STABLE_SECS   = 2                    # file size must not change for this long
 MAX_WAIT_SECS = 120                   # give up waiting for a growing file
+MAX_LOG_BYTES = 1_000_000             # rotate a log file past this size
+LOG_GENERATIONS = 2                   # keep watcher.log.1 and watcher.log.2
+FORGET_GONE_DAYS = 90                 # keep download IDs of deleted zips this long
 
 
 def log(msg: str) -> None:
@@ -196,25 +200,89 @@ def list_zips() -> list[str]:
     )
 
 
+def sorter_summary(output: str) -> str:
+    """'63 logs (Java Backend 37, JS Node 10, LH 16)' from the sorter's output."""
+    m = re.search(r"Scanned (\d+) \.txt files", output)
+    buckets = re.findall(r"📁 (.+?)\s+→ (\d+) files", output)
+    parts = ", ".join(f"{n.strip().removesuffix(' Logs')} {c}" for n, c in buckets)
+    total = f"{m.group(1)} logs" if m else "done"
+    return f"{total} ({parts})" if parts else total
+
+
 def process(path: str) -> tuple[bool, str]:
-    """Run the sorter on one zip. Return (ok, last line of output)."""
+    """Run the sorter on one zip. Return (ok, reason). Logs one line on
+    success; the sorter's last lines only when it fails."""
     name = os.path.basename(path)
     base = name[:-4]
     out_dir = os.path.join(DOWNLOADS, f"{base} - Formatted Logs")
-    log(f"▶ Running sorter on {name}")
     r = subprocess.run(
         [sys.executable, SORTER, path, "--output-dir", out_dir],
         cwd=DOWNLOADS, capture_output=True, text=True,
     )
-    with open(LOG_FILE, "a", encoding="utf-8") as f:
-        f.write(r.stdout + r.stderr)
+    output = r.stdout + r.stderr
     if r.returncode == 0:
-        log(f"✅ Done: {out_dir}")
+        log(f"✅ {name} → '{os.path.basename(out_dir)}': {sorter_summary(output)}")
         notify("Log Sorter", f"Formatted: {base}")
         return True, ""
-    lines = [ln.strip() for ln in (r.stdout + r.stderr).splitlines() if ln.strip()]
-    reason = next((ln for ln in reversed(lines) if ln.startswith("❌")), lines[-1] if lines else "")
+    lines = [ln.rstrip() for ln in output.splitlines() if ln.strip()]
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(f"    --- sorter output for {name} (last 20 lines) ---\n")
+        f.writelines(f"    {ln}\n" for ln in lines[-20:])
+    stripped = [ln.strip() for ln in lines]
+    reason = next((ln for ln in reversed(stripped) if ln.startswith("❌")), stripped[-1] if stripped else "")
     return False, reason
+
+
+# ── Housekeeping: log rotation and state cleanup ─────────────────────────────
+
+def rotate_logs() -> None:
+    """Rotate watcher.log and the launchd logs once they pass MAX_LOG_BYTES.
+    launchd reopens its log files on every run, so renaming them is safe."""
+    for name in ("watcher.log", "launchd.out.log", "launchd.err.log"):
+        path = os.path.join(STATE_DIR, name) if name != "watcher.log" else LOG_FILE
+        try:
+            if os.path.getsize(path) <= MAX_LOG_BYTES:
+                continue
+        except OSError:
+            continue
+        for i in range(LOG_GENERATIONS, 1, -1):
+            if os.path.exists(f"{path}.{i - 1}"):
+                os.replace(f"{path}.{i - 1}", f"{path}.{i}")
+        os.replace(path, f"{path}.1")
+
+
+def q_path(value) -> str:
+    """Path stored for a download ID (older state stored the path directly)."""
+    return value.get("path", "") if isinstance(value, dict) else str(value)
+
+
+def prune_state(state: dict, now: float | None = None) -> int:
+    """Forget zips that no longer exist. Download IDs are kept for
+    FORGET_GONE_DAYS after their zip is gone, so a copy of a deleted zip is
+    still recognised. Returns how many entries were removed."""
+    now = now or time.time()
+    removed = 0
+    for k in list(state):
+        if k not in state:          # already removed together with its zip
+            continue
+        v = state[k]
+        if k.startswith("/") and not os.path.exists(k):
+            del state[k]
+            removed += 1 + (state.pop("fail:" + k, None) is not None)
+        elif k.startswith("fail:") and not os.path.exists(k[5:]):
+            del state[k]
+            removed += 1
+        elif k.startswith("q:"):
+            p = q_path(v)
+            if p and os.path.exists(p):
+                if isinstance(v, dict):
+                    state[k] = p          # back to the plain form
+            elif not isinstance(v, dict):
+                state[k] = {"path": p, "gone": now}
+            elif now - v.get("gone", now) > FORGET_GONE_DAYS * 86400:
+                del state[k]
+                removed += 1
+    return removed
 
 
 def quarantine_info(path: str) -> tuple[int, str] | None:
@@ -272,6 +340,10 @@ def main() -> None:
         log(f"Init: marked {len(list_zips())} existing zips as processed")
         return
 
+    rotate_logs()
+    if prune_state(state):
+        save_state(state)
+
     # launchd does not re-trigger for changes made while this job runs,
     # so rescan until Downloads stops changing (max 5 passes).
     for _ in range(5):
@@ -306,7 +378,7 @@ def scan(state: dict, conf: dict | None = None) -> None:
             save_state(state)
             continue
         if q_key in state:
-            log(f"skip (copy or rename of {os.path.basename(state[q_key])}): {name}")
+            log(f"skip (copy or rename of {os.path.basename(q_path(state[q_key]))}): {name}")
             state[path] = key
             save_state(state)
             continue

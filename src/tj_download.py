@@ -456,6 +456,51 @@ def write_summary(path: Path, rows: dict) -> None:
     os.replace(tmp, path)
 
 
+# ── Run history: lets --retry-failed and "tjlogs runs" work from any folder ──
+
+MAX_RUNS = 20
+
+
+def runs_path() -> Path:
+    return CONFIG_PATH.parent / "runs.json"
+
+
+def load_runs() -> list:
+    """Recent runs, newest first."""
+    try:
+        runs = json.loads(runs_path().read_text(encoding="utf-8"))
+        return [r for r in runs if isinstance(r, dict) and r.get("out")]
+    except (OSError, ValueError):
+        return []
+
+
+def record_run(entry: dict) -> None:
+    """Add a run, newest first; one entry per output folder; keep MAX_RUNS."""
+    runs = [r for r in load_runs() if r.get("out") != entry["out"]]
+    runs.insert(0, entry)
+    path = runs_path()
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(runs[:MAX_RUNS], indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def short_path(p: str) -> str:
+    home = str(Path.home())
+    return "~" + p[len(home):] if p == home or p.startswith(home + os.sep) else p
+
+
+def list_runs() -> None:
+    runs = load_runs()
+    if not runs:
+        print("No runs recorded yet.")
+        return
+    for i, r in enumerate(runs, 1):
+        folder = r["out"] if Path(r["out"]).is_dir() else r["out"] + "  (folder gone)"
+        status = f"{r.get('ok', 0)} ok" + (f", {r['failed']} failed" if r.get("failed") else "")
+        print(f"{i:>2}  {r.get('time', '?'):<16}  {r.get('site', '?'):<8}  {status:<18}  {short_path(folder)}")
+    print("\nRetry a run's failures:  tjlogs dl --retry-failed --run N")
+
+
 def is_failed(row: dict) -> bool:
     return row.get("download") in ("failed", "not run") or row.get("format") == "failed"
 
@@ -585,7 +630,11 @@ def main():
     ap.add_argument("--no-format", action="store_true", help="download only, don't format")
     ap.add_argument("--retry-failed", nargs="?", const="", metavar="CSV",
                     help="retry the keys that failed (download or format) in a summary CSV "
-                         f"(default: <output>/{SUMMARY_NAME})")
+                         f"(default: <output>/{SUMMARY_NAME}; if there is none, the "
+                         "latest run with failures)")
+    ap.add_argument("--run", type=int, metavar="N",
+                    help="use the output folder (and site) of run N from 'tjlogs runs'")
+    ap.add_argument("--list-runs", action="store_true", help="list recent runs and exit")
     ap.add_argument("--set-token", action="store_true",
                     help="save the copied token for the site (Keychain or config file) and exit")
     ap.add_argument("--clear-token", action="store_true",
@@ -608,16 +657,39 @@ def main():
         print(f"✔ Config up to date: {CONFIG_PATH}")
         return
 
+    if args.list_runs:
+        list_runs()
+        return
+
     default_out = Path(cfg.get("out_dir", "./logs")).expanduser()
     args.reformat = set()
     retry_keys = []
+
+    if args.run is not None:
+        runs = load_runs()
+        if not 1 <= args.run <= len(runs):
+            sys.exit(f"No run {args.run}. See 'tjlogs runs' ({len(runs)} recorded).")
+        picked = runs[args.run - 1]
+        args.out = args.out or Path(picked["out"])
+        args.site = args.site or picked.get("site")
+        print(f"Using run {args.run}: {short_path(picked['out'])} ({picked.get('site')}, {picked.get('time')})")
+
     if args.retry_failed is not None:
         csv_path = Path(args.retry_failed).expanduser() if args.retry_failed else None
         if csv_path and args.out is None:
             args.out = csv_path.parent
+        if csv_path is None and args.out is None and not (default_out / SUMMARY_NAME).exists():
+            # Nothing here: fall back to the latest run that still has failures.
+            latest = next((r for r in load_runs() if r.get("failed")
+                           and (Path(r["out"]) / SUMMARY_NAME).exists()), None)
+            if latest:
+                args.out = Path(latest["out"])
+                print(f"No summary in {default_out}; using the latest run with failures: "
+                      f"{short_path(latest['out'])} ({latest.get('time')})")
         csv_path = csv_path or (args.out or default_out).expanduser() / SUMMARY_NAME
         if not csv_path.exists():
-            sys.exit(f"No summary found at {csv_path}. Pass the CSV path or the -o folder used before.")
+            sys.exit(f"No summary found at {csv_path}. Pass the CSV path, -o FOLDER, "
+                     f"or --run N (see 'tjlogs runs').")
         failed = [r for r in read_summary(csv_path).values() if is_failed(r)]
         if args.site is None:
             sites = sorted({r["site"] for r in failed if r.get("site")})
@@ -630,6 +702,12 @@ def main():
         failed = [r for r in failed if not r.get("site") or r["site"] == want]
         if not failed:
             print(f"Nothing to retry: no failed keys for '{want}' in {csv_path}")
+            other = next((r for r in load_runs() if r.get("failed")
+                          and Path(r["out"]).resolve() != csv_path.parent.resolve()), None)
+            if other:
+                n = load_runs().index(other) + 1
+                print(f"Run {n} ({short_path(other['out'])}) has {other['failed']} failed: "
+                      f"tjlogs dl --retry-failed --run {n}")
             return
         retry_keys = [r["key"] for r in failed]
         args.reformat = {r["key"] for r in failed if r.get("format") == "failed"}
@@ -707,14 +785,18 @@ def main():
 
     missing = [r[0] for r in rows if r[1] in ("failed", "not run")]
     fmt_failed = [r[0] for r in rows if r[3] == "failed"]
+    folder_failed = sum(1 for r in summary.values() if is_failed(r))
+    record_run({"time": datetime.now().strftime("%Y-%m-%d %H:%M"), "site": site,
+                "out": str(args.out.resolve()), "keys": len(summary),
+                "ok": len(summary) - folder_failed, "failed": folder_failed})
     print(f"\n{len(keys) - len(missing)} of {len(keys)} keys saved in {args.out.resolve()}")
     if fmt_failed:
         print("Format failed: " + ", ".join(fmt_failed))
     if missing:
         print("Missing: " + ", ".join(missing))
     if missing or fmt_failed:
-        out_hint = "" if args.out.resolve() == default_out.resolve() else f" -o '{args.out}'"
-        print(f"Retry only these:  tjlogs dl --retry-failed{out_hint}")
+        hint = "" if args.out.resolve() == default_out.resolve() else " --run 1"
+        print(f"Retry only these:  tjlogs dl --retry-failed{hint}   (works from any folder)")
         sys.exit(1)
 
 

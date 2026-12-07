@@ -36,7 +36,8 @@ the watcher's state, and leaves the watcher OFF if you turned it off.
 | `tjlogs dl -c KEY...` | Use the token you copied; it is saved once the site accepts it |
 | `tjlogs dl -f keys.txt` | Keys from a file |
 | `tjlogs dl -f sheet.csv --column "booking key"` | Keys from one CSV column (any case) |
-| `tjlogs dl --retry-failed` | Redo the keys that failed, from `_summary.csv` |
+| `tjlogs dl --retry-failed` | Redo the keys that failed, from any folder (see below) |
+| `tjlogs runs` | Recent runs: folder, site, ok/failed counts |
 | `tjlogs fmt FILE.zip` | Format one zip or folder |
 | `tjlogs token qa` / `tjlogs token clear qa` | Save the copied token / delete it |
 | `tjlogs config` | Show settings, where each token is and when it expires |
@@ -47,6 +48,26 @@ the watcher's state, and leaves the watcher OFF if you turned it off.
 Run `tjlogs dl -h` for every download option. Downloads go to `./logs` unless
 you pass `-o DIR`. Keys already downloaded or formatted are skipped
 (`--overwrite` redoes them).
+
+### Finding runs and retrying failures
+
+Each run updates `_summary.csv` in its output folder and is recorded in
+`~/.log_bucket_sorter/runs.json`. The last 20 output folders are kept,
+newest first.
+
+```
+$ tjlogs runs
+ 1  2026-12-07 14:02  tripjack  18 ok, 2 failed      ~/work/ticket-42/logs
+ 2  2026-12-07 11:10  qa        5 ok                 ~/Downloads/logs
+```
+
+- `tjlogs dl --retry-failed` uses `./logs/_summary.csv`. If there is none, it
+  uses the latest run that still has failures, and says which.
+- `tjlogs dl --retry-failed --run N` retries run N from the list, with its site.
+- `-o DIR` or a CSV path still picks a folder directly.
+
+To keep everything in one place, set `"out_dir": "~/Downloads/TJ Logs"` in
+the config.
 
 ## Tokens
 
@@ -99,6 +120,13 @@ Always Allow.
   not come from a browser, are skipped.
 - **Failures:** a zip that keeps failing is given up after `max_failures`
   tries, with one notification.
+- **Watcher log:** `watcher.log` gets one line per zip, for example
+  `✅ TJS….zip → '… - Formatted Logs': 63 logs (Java Backend 37, JS Node 10, AFKL 16)`.
+  The sorter's last 20 lines are added only when it fails. The watcher log
+  and the launchd logs are rotated at 1 MB, keeping 2 old copies.
+- **State cleanup:** `processed.json` forgets zips that were deleted. Their
+  download IDs are kept for 90 days, so a copy of a deleted zip is still
+  recognised.
 
 ## Safety
 

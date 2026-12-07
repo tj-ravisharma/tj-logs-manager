@@ -3,7 +3,8 @@
 #
 #   tjlogs dl KEY... [-f keys.txt] [--qa] [-c] [-o DIR]   bulk download + format
 #   tjlogs dl -f sheet.csv --column "Booking Key"           keys from a CSV column (any case)
-#   tjlogs dl --retry-failed [CSV] [-o DIR]                 redo failed keys from _summary.csv
+#   tjlogs dl --retry-failed [--run N]                      redo failed keys (any folder)
+#   tjlogs runs                                             recent runs and their folders
 #   tjlogs fmt FILE.zip [--verbose]                         format one zip or folder
 #   tjlogs token [qa|tripjack]                              save copied token (Keychain)
 #   tjlogs token clear [qa|tripjack]                        delete stored token
@@ -59,6 +60,8 @@ case "$1" in
     else exec "$PY" "$APP/tj_download.py" "$action"; fi ;;
   config)
     exec "$PY" "$APP/tj_download.py" --show-config ;;
+  runs)
+    exec "$PY" "$APP/tj_download.py" --list-runs ;;
   watch)
     shift; watch_cmd "$@" ;;
   update)
@@ -72,6 +75,6 @@ case "$1" in
   -v|--version|version)
     echo "tjlogs $(cat "$APP/VERSION" 2>/dev/null || echo unknown)" ;;
   *)
-    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
     [ -z "$1" ] || [ "$1" = "-h" ] || [ "$1" = "--help" ] || exit 1 ;;
 esac
