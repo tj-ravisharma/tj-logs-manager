@@ -286,6 +286,14 @@ class DownloaderTest(unittest.TestCase):
         nums = [int(n) for n in re.findall(r"\[(\d+)/20\]", out)]
         self.assertEqual(sorted(nums), list(range(1, 21)))
 
+    def test_https_uses_certificates_even_without_pythons_own(self):
+        import ssl
+        ctx = t.tls_context()
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+        if t.ca_source() != "none":
+            self.assertGreater(ctx.cert_store_stats()["x509_ca"], 0)
+
     # ── parallel runs (#7) ───────────────────────────────────────────────────
 
     def test_parallel_record_run_loses_nothing(self):

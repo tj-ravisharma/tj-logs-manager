@@ -188,6 +188,11 @@ exits with 1 if anything is broken.
   shows "Operation not permitted", add the Python shown by
   `tjlogs watch status` under System Settings > Privacy & Security > Full Disk
   Access, then run `tjlogs watch off` and `tjlogs watch on`.
+- **`CERTIFICATE_VERIFY_FAILED`:** Python from python.org has no HTTPS
+  certificates until you run `Install Certificates.command` in
+  `/Applications/Python 3.x/`. The tools fall back to macOS's own
+  certificates (`/etc/ssl/cert.pem`), so this only matters if that file is
+  missing; `tjlogs doctor` shows which certificates are used.
 - **Python not found:** install it from python.org or with
   `brew install python`. Nothing needs reinstalling afterwards.
 

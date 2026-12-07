@@ -34,6 +34,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -100,7 +101,27 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
         return new
 
 
-opener = urllib.request.build_opener(SafeRedirect)
+SYSTEM_CA_FILE = "/etc/ssl/cert.pem"   # certificates that ship with macOS
+
+
+def ca_source() -> str:
+    """Where HTTPS certificates come from: 'python' or SYSTEM_CA_FILE.
+    Python from python.org has none until its "Install Certificates.command"
+    is run; macOS's own bundle is used then. Checks always stay on."""
+    paths = ssl.get_default_verify_paths()
+    if paths.cafile or paths.capath:
+        return "python"
+    return SYSTEM_CA_FILE if os.path.isfile(SYSTEM_CA_FILE) else "none"
+
+
+def tls_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    if ca_source() == SYSTEM_CA_FILE:
+        ctx.load_verify_locations(cafile=SYSTEM_CA_FILE)
+    return ctx
+
+
+opener = urllib.request.build_opener(SafeRedirect, urllib.request.HTTPSHandler(context=tls_context()))
 
 
 def say(msg):

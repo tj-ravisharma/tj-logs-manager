@@ -116,7 +116,7 @@ def site_reachable(url: str) -> str:
     """'' when the site answers (any HTTP status), else the error. No token is sent."""
     req = urllib.request.Request(url, headers={"User-Agent": "tjlogs-doctor"}, method="HEAD")
     try:
-        with urllib.request.urlopen(req, timeout=SITE_TIMEOUT):
+        with urllib.request.urlopen(req, timeout=SITE_TIMEOUT, context=t.tls_context()):
             return ""
     except urllib.error.HTTPError:
         return ""          # it answered; auth or method errors are fine here
@@ -162,6 +162,14 @@ def check_install(r: Report):
                 r.add(WARN, f"Repo {short(src)} is at {repo}, installed is {version}",
                       "tjlogs update")
     r.add(OK, f"Python {sys.version.split()[0]}: {sys.executable}")
+    ca = t.ca_source()
+    if ca == "python":
+        r.add(OK, "HTTPS certificates: Python's own")
+    elif ca == "none":
+        r.add(FAIL, "No HTTPS certificates: downloads will fail with CERTIFICATE_VERIFY_FAILED",
+              "run 'Install Certificates.command' in /Applications/Python 3.x/")
+    else:
+        r.add(OK, f"HTTPS certificates: macOS ({ca}); this Python has none of its own")
     found = which_tjlogs()
     want = os.path.realpath(os.path.join(app, "tjlogs"))
     if not found:
