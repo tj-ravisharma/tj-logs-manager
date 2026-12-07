@@ -99,6 +99,37 @@ class SorterTest(unittest.TestCase):
         self.assertIn("unsafe zip entry", r.stdout)
         self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.d), "evil.txt")))
 
+    def test_zip_is_read_directly_without_extracting(self):
+        r = run_sorter("TJS1.zip", cwd=self.d)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Extracted", r.stdout)
+        self.assertEqual(sorted(os.listdir(self.d)), ["TJS1 - Formatted Logs", "TJS1.zip"])
+
+    def test_keep_extracted_keeps_a_copy_and_same_output(self):
+        r = run_sorter("TJS1.zip", "--output-dir", "direct", cwd=self.d)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        r = run_sorter("TJS1.zip", "--keep-extracted", "--output-dir", "kept", cwd=self.d)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertTrue(os.path.isdir(os.path.join(self.d, "TJS1 - Extracted")))
+        tree = lambda root: sorted(os.path.relpath(os.path.join(dp, f), root)
+                                   for dp, _, fs in os.walk(root) for f in fs)
+        self.assertEqual(tree(os.path.join(self.d, "direct")), tree(os.path.join(self.d, "kept")))
+
+    def test_extract_dir_implies_keep(self):
+        r = run_sorter("TJS1.zip", "--extract-dir", "raw", cwd=self.d)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertTrue(os.path.isdir(os.path.join(self.d, "raw")))
+
+    def test_safe_names_has_no_windows_bad_characters(self):
+        r = run_sorter("TJS1.zip", "--safe-names", cwd=self.d)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        names = [f for _, ds, fs in os.walk(self.out) for f in ds + fs]
+        self.assertTrue(names)
+        self.assertFalse([n for n in names if any(c in n for c in ':*?"<>|')], names)
+        # Off by default: names keep their colons.
+        run_sorter("TJS1.zip", cwd=self.d)
+        self.assertTrue(any(":" in f for _, _, fs in os.walk(self.out) for f in fs))
+
     def test_zip_output_leaves_out_marker(self):
         self.assertEqual(run_sorter("TJS1.zip", "--zip-output", cwd=self.d).returncode, 0)
         with zipfile.ZipFile(self.out + ".zip") as zf:

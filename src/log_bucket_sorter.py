@@ -4,9 +4,8 @@
 ║         LOG BUCKETING · SORTING · FORMATTING TOOL  v2               ║
 ║                                                                      ║
 ║  Input : A .zip file OR a flat folder containing raw .txt log files  ║
-║          A zip is first extracted to "<zip_name> - Extracted", and   ║
-║          all processing runs on that extracted folder. The folder    ║
-║          is deleted afterwards unless --keep-extracted is given.     ║
+║          A zip is read directly; nothing is extracted to disk        ║
+║          unless --keep-extracted or --extract-dir is given.          ║
 ║  Output: A structured output folder (optionally zipped)              ║
 ║                                                                      ║
 ║  BUCKETS:                                                            ║
@@ -42,8 +41,9 @@ Usage:
 
 Options:
     --output-dir  DIR       Output directory (default: <input_name> - Formatted Logs)
-    --extract-dir DIR       Zip extract folder (default: <zip_name> - Extracted, next to zip)
-    --keep-extracted        Keep the extracted folder (deleted by default after processing)
+    --keep-extracted        Also extract the zip to "<zip_name> - Extracted" and keep it
+    --extract-dir DIR       Extract the zip to DIR and keep it (implies --keep-extracted)
+    --safe-names            Replace : * ? " < > | in output names with - (for Windows)
     --zip-output            Also create a .zip of the output folder
     --java-dir    NAME      Java Backend folder name   (default: "Java Backend Logs")
     --jsnode-dir  NAME      JS Node folder name        (default: "JS Node Logs")
@@ -229,6 +229,15 @@ def flat_stem(entry_name: str) -> str:
     return flat
 
 
+WINDOWS_BAD_CHARS = re.compile(r'[:*?"<>|\\]')
+SAFE_NAMES = False   # set from --safe-names
+
+
+def out_name(name: str) -> str:
+    """Output file or folder name; with --safe-names, valid on Windows too."""
+    return WINDOWS_BAD_CHARS.sub("-", name) if SAFE_NAMES else name
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 #  FORMAT HELPERS
 # ─────────────────────────────────────────────────────────────────────────────
@@ -315,16 +324,18 @@ def iter_txt_files(source: str):
 
     if zipfile.is_zipfile(source):
         with zipfile.ZipFile(source, "r") as zf:
-            for entry in zf.namelist():
-                if is_junk(entry) or entry.endswith("/"):
+            for info in zf.infolist():
+                entry = info.filename.replace("\\", "/")
+                if is_junk(entry) or info.is_dir():
                     continue
                 if not entry.lower().endswith(".txt"):
                     continue
-                yield entry, zf.read(entry)
+                yield entry.lstrip("/"), zf.read(info)
 
     elif os.path.isdir(source):
-        for dp, _, fns in os.walk(source):
-            for fn in fns:
+        for dp, dns, fns in os.walk(source):
+            dns.sort()  # fixed order, so logs with equal timestamps keep a stable order
+            for fn in sorted(fns):
                 if not fn.lower().endswith(".txt"):
                     continue
                 full = os.path.join(dp, fn)
@@ -475,7 +486,7 @@ def process_java_backend(entries, output_dir, folder_name, do_format, verbose):
             text = content.decode("utf-8", errors="replace")
             ext  = ".txt"
 
-        out = f"{idx}.{stem}{ext}"
+        out = out_name(f"{idx}.{stem}{ext}")
         with open(os.path.join(bucket_dir, out), "w", encoding="utf-8") as f:
             f.write(text)
         saved += 1
@@ -509,7 +520,7 @@ def process_js_node(entries, output_dir, folder_name, do_format, verbose):
             text = content.decode("utf-8", errors="replace")
             ext  = ".txt"
 
-        out = f"{idx}.{stem}{ext}"
+        out = out_name(f"{idx}.{stem}{ext}")
         with open(os.path.join(bucket_dir, out), "w", encoding="utf-8") as f:
             f.write(text)
         saved += 1
@@ -571,7 +582,7 @@ def process_supplier(entries, output_dir, supplier_dir_override, verbose):
         # Sort by generationTime, then Request before Response on tie
         group.sort(key=sort_key_ts_reqres_dict)
 
-        folder_name = supplier_dir_override or f"{source_name} Logs"
+        folder_name = out_name(supplier_dir_override or f"{source_name} Logs")
         bucket_dir  = os.path.join(output_dir, folder_name)
         os.makedirs(bucket_dir, exist_ok=True)
 
@@ -607,7 +618,7 @@ def process_supplier(entries, output_dir, supplier_dir_override, verbose):
                         print(f"    ⚠  Unknown format → .txt: {fn}")
 
             stem = flat_stem(fn)
-            out  = f"{idx}.{stem}{ext}"
+            out  = out_name(f"{idx}.{stem}{ext}")
             with open(os.path.join(bucket_dir, out), "w", encoding="utf-8") as f:
                 f.write(text)
             saved += 1
@@ -633,7 +644,7 @@ def process_unknown(entries, output_dir, verbose):
     # Numbered like the other buckets, so two files with the same name can't
     # overwrite each other.
     for idx, (full_name, content) in enumerate(entries, 1):
-        out = f"{idx}.{flat_stem(full_name)}{os.path.splitext(full_name)[-1]}"
+        out = out_name(f"{idx}.{flat_stem(full_name)}{os.path.splitext(full_name)[-1]}")
         with open(os.path.join(bucket_dir, out), "wb") as f:
             f.write(content)
         if verbose:
@@ -648,6 +659,8 @@ def process_unknown(entries, output_dir, verbose):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def run(source: str, args: argparse.Namespace):
+    global SAFE_NAMES
+    SAFE_NAMES = bool(getattr(args, "safe_names", False))
     is_zip = zipfile.is_zipfile(source)
 
     # ── Determine output directory ────────────────────────────────────────────
@@ -659,8 +672,10 @@ def run(source: str, args: argparse.Namespace):
         base = re.sub(r"\s*-\s*(RCA|Formatted\s+Logs)\s*$", "", base, flags=re.IGNORECASE)
         output_dir = f"{base} - Formatted Logs"
 
+    # A zip is read directly. It is extracted to disk only when asked to,
+    # and that copy is kept.
     extract_dir = None
-    if is_zip:
+    if is_zip and (args.keep_extracted or args.extract_dir):
         extract_dir = args.extract_dir or os.path.join(
             os.path.dirname(os.path.abspath(source)),
             f"{zip_base_name(source)} - Extracted",
@@ -686,11 +701,10 @@ def run(source: str, args: argparse.Namespace):
     print(f"  Output  : {output_dir}/")
     print(f"{'═' * 68}\n")
 
-    # ── Extract zip (if given) and work on the extracted folder ──────────────
-    work_dir = source
-    if is_zip:
+    # ── Read the zip (or folder); extract a copy only if asked ───────────────
+    if extract_dir:
         extract_zip(source, extract_dir, args.verbose)
-        work_dir = extract_dir
+    work_dir = source
 
     # ── Collect & classify ────────────────────────────────────────────────────
     java:     list[tuple[str, bytes]] = []
@@ -735,10 +749,8 @@ def run(source: str, args: argparse.Namespace):
                     zf.write(full, arc)
         print(f"  ✅ {zip_path}  ({os.path.getsize(zip_path)//1024:,} KB)")
 
-    # ── Delete extracted folder (unless --keep-extracted) ────────────────────
-    if extract_dir and not args.keep_extracted:
-        shutil.rmtree(extract_dir, ignore_errors=True)
-        print(f"\n  🧹 Removed extract folder: {extract_dir}/")
+    if extract_dir:
+        print(f"\n  📂 Extracted copy kept: {extract_dir}/")
 
     print(f"\n{'═' * 68}")
     print(f"  ✅ ALL DONE  →  {output_dir}/")
@@ -759,9 +771,13 @@ def build_parser():
     p.add_argument("source",
         help="Input .zip file (\".zip\" extension optional) or folder of raw .txt log files")
     p.add_argument("--extract-dir", default=None, metavar="DIR",
-        help="Where to extract the zip  (default: '<zip_name> - Extracted' next to the zip)")
+        help="Also extract the zip to DIR and keep it (implies --keep-extracted)")
     p.add_argument("--keep-extracted", action="store_true",
-        help="Keep the extracted folder (default: delete it after the formatted folder is built)")
+        help="Also extract the zip to '<zip_name> - Extracted' next to it and keep it "
+             "(default: the zip is read directly, nothing is extracted)")
+    p.add_argument("--safe-names", action="store_true",
+        help='Replace : * ? " < > | in output file and folder names with "-", '
+             "so the output also works on Windows")
     p.add_argument("--output-dir", default=None, metavar="DIR",
         help="Output directory  (default: '<source_name> - Formatted Logs')")
     p.add_argument("--zip-output", action="store_true",

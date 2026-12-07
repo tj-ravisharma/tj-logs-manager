@@ -41,13 +41,15 @@ def make_log_zip(path: str, root: str = "TJS11120000135982 - RCA", extra: dict |
 class FakeProbeServer:
     """Serves /jsp/probe/downloadAll/<KEY>/false.
 
-    routes: key -> (status, content_type, body). Unlisted keys get ZIP_BODY.
+    routes: key -> (status, content_type, body[, headers]). Unlisted keys get ZIP_BODY.
+    queue:  key -> list of such responses, used up (one per request) before routes.
     Requests without "Authorization: Bearer <good_token>" get 401.
     """
 
     def __init__(self, zip_body: bytes, good_token: str):
         self.zip_body, self.good_token = zip_body, good_token
         self.routes: dict = {}
+        self.queue: dict = {}
         self.hits: list = []
         outer = self
 
@@ -62,8 +64,14 @@ class FakeProbeServer:
                     self.send_response(401)
                     self.end_headers()
                     return
-                status, ctype, body = outer.routes.get(key, (200, "application/zip", outer.zip_body))
+                if outer.queue.get(key):
+                    resp = outer.queue[key].pop(0)
+                else:
+                    resp = outer.routes.get(key, (200, "application/zip", outer.zip_body))
+                status, ctype, body = resp[:3]
                 self.send_response(status)
+                for name, value in (resp[3] if len(resp) > 3 else {}).items():
+                    self.send_header(name, value)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()

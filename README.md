@@ -7,9 +7,11 @@ Tools for probe logs on macOS:
   `<key> - Formatted Logs` as soon as it arrives.
 - **Downloads watcher**: when a log zip finishes downloading in the browser
   into `~/Downloads`, it is formatted automatically next to the zip.
-- **`log_bucket_sorter.py`** (`tjlogs fmt`): the formatter. It sorts logs into
-  Java Backend, JS Node and per-supplier folders, ordered by time, with
-  pretty-printed JSON and XML.
+- **`log_bucket_sorter.py`** (`tjlogs fmt`): the formatter. It reads the zip
+  directly (nothing is extracted to disk) and sorts logs into Java Backend,
+  JS Node and per-supplier folders, ordered by time, with pretty-printed JSON
+  and XML. `--keep-extracted` also saves an extracted copy. Logs with the same
+  timestamp keep their order from the zip.
 
 ## Install
 
@@ -49,6 +51,12 @@ Run `tjlogs dl -h` for every download option. Downloads go to `./logs` unless
 you pass `-o DIR`. Keys already downloaded or formatted are skipped
 (`--overwrite` redoes them).
 
+- **Same key on both sites:** if a folder already has a key from one site, the
+  other site's files are saved as `KEY (qa).zip` / `KEY (qa) - Formatted Logs`.
+  `_summary.csv` keeps one row per key and site.
+- **Rate limits:** on HTTP 429 the tool waits as long as the server's
+  `Retry-After` header asks (at most 2 minutes), then tries again.
+
 ### Finding runs and retrying failures
 
 Each run updates `_summary.csv` in its output folder and is recorded in
@@ -64,6 +72,8 @@ $ tjlogs runs
 - `tjlogs dl --retry-failed` uses `./logs/_summary.csv`. If there is none, it
   uses the latest run that still has failures, and says which.
 - `tjlogs dl --retry-failed --run N` retries run N from the list, with its site.
+- If the failed keys come from both sites, each site is retried in turn with
+  its own token. With `-c` you retry one site at a time (`--site NAME`).
 - `-o DIR` or a CSV path still picks a folder directly.
 
 To keep everything in one place, set `"out_dir": "~/Downloads/TJ Logs"` in
@@ -86,6 +96,10 @@ stops the run (`--ignore-expiry` overrides), and one about to expire gives a
 warning. macOS may ask once whether `security` can use the Keychain; choose
 Always Allow.
 
+The Keychain keeps the token out of files, but any program running as you can
+still read it with `security find-generic-password -s tjlogs -w`. Treat the
+token like a password and clear it (`tjlogs token clear`) when you are done.
+
 ## Settings: `~/.log_bucket_sorter/config.json`
 
 ```json
@@ -96,6 +110,7 @@ Always Allow.
   "workers": 3,
   "format": true,
   "expiry_warn_minutes": 15,
+  "safe_names": false,
   "watcher": {
     "extra_url_patterns": [],
     "match_any_url": false,
@@ -111,6 +126,11 @@ Always Allow.
 
 - **Sites:** if a site wants the token as a cookie, set its `"auth"` to
   `"cookie:<NAME>"`.
+- **Windows-safe names:** `"safe_names": true` (or `--safe-names` on
+  `tjlogs dl` / `tjlogs fmt`) replaces `: * ? " < > |` in output file and
+  folder names with `-`, so the output can be opened on Windows. It is off by
+  default, so names on the Mac stay as they are. The watcher follows this
+  setting too.
 - **Watcher URLs:** each site's `<host>/jsp/probe/downloadAll` is accepted
   automatically. Add other URL parts to `extra_url_patterns`. Check the list
   with `tjlogs watch urls`.
@@ -133,7 +153,8 @@ Always Allow.
 - The formatter only clears folders it created. They hold a hidden marker
   file, or are recognised as output of an older version. It refuses any other
   folder that has files.
-- Zip entries that would land outside the extract folder are skipped.
+- With `--keep-extracted`, zip entries that would land outside the extract
+  folder are skipped.
 
 ## Troubleshooting
 
@@ -143,6 +164,20 @@ Always Allow.
   Access, then run `tjlogs watch off` and `tjlogs watch on`.
 - **Python not found:** install it from python.org or with
   `brew install python`. Nothing needs reinstalling afterwards.
+
+## Other systems
+
+The watcher and `tjlogs` need macOS (launchd, Keychain, `xattr`). The
+formatter and the downloader are plain Python and run anywhere with Python
+3.9+:
+
+```bash
+python3 src/log_bucket_sorter.py TICKET.zip --safe-names
+TJ_AUTH_TOKEN=... python3 src/tj_download.py KEY1 KEY2
+```
+
+Outside macOS the token comes from `-c`, an environment variable or
+`"token_store": "file"`.
 
 ## Development
 

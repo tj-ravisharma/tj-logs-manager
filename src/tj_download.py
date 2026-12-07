@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import email.utils
 import getpass
 import http.client
 import json
@@ -60,6 +61,7 @@ DEFAULT_CONFIG = {
     "workers": 3,
     "format": True,
     "expiry_warn_minutes": 15,          # warn when a JWT token expires sooner than this
+    "safe_names": False,                # true: no : * ? " < > | in output names (Windows)
     # Downloads watcher: each site's "<host>/jsp/probe/downloadAll" is accepted
     # automatically; add other URL substrings to extra_url_patterns.
     "watcher": {
@@ -436,15 +438,42 @@ def read_keys(args, extra=()):
 # ── Summary CSV (kept across runs in the same output folder) ─────────────────
 
 SUMMARY_NAME = "_summary.csv"
-SUMMARY_FIELDS = ["key", "site", "download", "detail", "format", "format_detail", "time"]
+SUMMARY_FIELDS = ["key", "site", "download", "detail", "format", "format_detail", "time", "file"]
 
 
-def read_summary(path: Path) -> dict:
-    """Rows by key. Older summaries without a site/time column still load."""
+def read_summary(path: Path, default_site: str = "") -> dict:
+    """Rows by (key, site), so one key can have a row per site. Older
+    summaries without a site column load as default_site."""
     if not path.exists():
         return {}
+    rows = {}
     with open(path, newline="", encoding="utf-8") as fh:
-        return {r["key"]: r for r in csv.DictReader(fh) if r.get("key")}
+        for r in csv.DictReader(fh):
+            if r.get("key"):
+                r["site"] = r.get("site") or default_site
+                rows[(r["key"], r["site"])] = r
+    return rows
+
+
+def stem(args, key: str) -> str:
+    """File name (without .zip) used for a key in the output folder."""
+    return getattr(args, "stems", {}).get(key, key)
+
+
+def pick_stems(keys, site: str, summary: dict) -> dict:
+    """Keep each key's earlier file name for this site. A key that already has
+    files from another site in this folder gets "KEY (site)", so the two sites
+    never overwrite each other."""
+    stems = {}
+    for key in keys:
+        row = summary.get((key, site))
+        if row:
+            stems[key] = row.get("file") or key
+        elif any(k == key and s != site for k, s in summary):
+            stems[key] = f"{key} ({site})"
+        else:
+            stems[key] = key
+    return stems
 
 
 def write_summary(path: Path, rows: dict) -> None:
@@ -507,6 +536,31 @@ def is_failed(row: dict) -> bool:
 
 # ── Download ─────────────────────────────────────────────────────────────────
 
+MAX_RETRY_AFTER = 120  # seconds; caps a bad or huge Retry-After header
+
+
+def retry_after(headers, now=None) -> float | None:
+    """Seconds to wait from a Retry-After header (seconds or an HTTP date),
+    capped at MAX_RETRY_AFTER. None when missing or unreadable."""
+    value = (headers.get("Retry-After") if headers else None) or ""
+    value = value.strip()
+    if not value:
+        return None
+    if value.isdigit():
+        secs = float(value)
+    else:
+        try:
+            when = email.utils.parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        secs = (when - (now or datetime.now(timezone.utc))).total_seconds()
+    return max(0.0, min(secs, MAX_RETRY_AFTER))
+
+
 def body_preview(path: Path, limit: int = 120) -> str:
     """First characters of a response body, on one line, for error messages."""
     with open(path, "rb") as fh:
@@ -519,7 +573,7 @@ def fetch(key, args, auth, saver):
     url = f"{args.base_url.rstrip('/')}/jsp/probe/downloadAll/{key}/false"
     req = urllib.request.Request(url, headers={"User-Agent": "bulk-log-download/1.0"})
     req.add_unredirected_header(*auth)
-    part = args.out / f"{key}.part"
+    part = args.out / f"{stem(args, key)}.part"
     try:
         with opener.open(req, timeout=args.timeout) as resp:
             disposition = resp.headers.get("Content-Disposition", "")
@@ -545,7 +599,7 @@ def fetch(key, args, auth, saver):
             if not zipfile.is_zipfile(part):
                 raise ValueError(f"server sent {ctype}, not a zip: {body_preview(part)}")
             saver.accepted()  # only a real zip proves the token works
-        target = args.out / f"{key}.zip"
+        target = args.out / f"{stem(args, key)}.zip"
         os.replace(part, target)
         return target, size
     finally:
@@ -558,11 +612,12 @@ def run_key(key, args, auth, saver):
         return key, "not run", "stopped after an auth failure", None
     # Keys retried after a failed format are downloaded again: the zip may be bad.
     if not args.overwrite and key not in args.reformat:
-        done = args.out / f"{key}.zip"
+        done = args.out / f"{stem(args, key)}.zip"
         if zipfile.is_zipfile(done):
             return key, "skipped", f"already have {done.name}", done
     error = ""
     for attempt in range(args.retries + 1):
+        wait = 2 ** attempt
         if stop.is_set():
             return key, "not run", "stopped after an auth failure", None
         try:
@@ -578,12 +633,18 @@ def run_key(key, args, auth, saver):
                 return key, "failed", error + " (token rejected or expired)", None
             if e.code != 429 and e.code < 500:
                 return key, "failed", error, None
+            if e.code == 429:
+                asked = retry_after(e.headers)
+                if asked is not None:
+                    wait = asked
+                if attempt < args.retries:
+                    say(f"⏳ {key}: rate limited (HTTP 429), waiting {wait:g}s")
         except ValueError as e:
             return key, "failed", str(e), None
         except (OSError, http.client.HTTPException) as e:
             error = str(e) or type(e).__name__
         if attempt < args.retries:
-            time.sleep(2 ** attempt)
+            time.sleep(wait)
     return key, "failed", error, None
 
 
@@ -591,13 +652,15 @@ def run_key(key, args, auth, saver):
 
 def format_zip(key, path: Path, args):
     """Run log_bucket_sorter.py on one zip. Return (status, detail)."""
-    out_dir = args.out / f"{key} - Formatted Logs"
+    out_dir = args.out / f"{stem(args, key)} - Formatted Logs"
     if out_dir.exists() and not args.overwrite and key not in args.reformat:
         return "skipped", f"already have '{out_dir.name}'"
     if path.suffix.lower() != ".zip":
         return "skipped", f"{path.name} is not a zip"
-    r = subprocess.run([sys.executable, str(SORTER), str(path), "--output-dir", str(out_dir)],
-                       cwd=args.out, capture_output=True, text=True)
+    cmd = [sys.executable, str(SORTER), str(path), "--output-dir", str(out_dir)]
+    if getattr(args, "safe_names", False):
+        cmd.append("--safe-names")
+    r = subprocess.run(cmd, cwd=args.out, capture_output=True, text=True)
     if r.returncode != 0:
         tail = (r.stdout + r.stderr).strip().splitlines()[-1:] or ["unknown error"]
         return "failed", tail[0].strip()
@@ -606,6 +669,23 @@ def format_zip(key, path: Path, args):
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
+
+def retry_each_site(sites, csv_path: Path, args) -> None:
+    """Failed keys from several sites: retry each site in turn, as its own run
+    with its own token. Exits with the worst exit code."""
+    if args.clipboard:
+        sys.exit(f"Failed keys come from {len(sites)} sites ({', '.join(sites)}), and one "
+                 f"copied token can't be for both. Retry one site at a time:\n"
+                 + "\n".join(f"  tjlogs dl --retry-failed '{csv_path}' --site {s} -c" for s in sites))
+    print(f"Failed keys come from {len(sites)} sites; retrying each in turn: {', '.join(sites)}")
+    code = 0
+    for s in sites:
+        print(f"\n── {s} " + "─" * 40, flush=True)
+        r = subprocess.run([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:],
+                            "--retry-failed", str(csv_path), "--site", s])
+        code = max(code, r.returncode)
+    sys.exit(code)
+
 
 def main():
     ap = argparse.ArgumentParser(prog="tjlogs dl", description=__doc__,
@@ -628,6 +708,9 @@ def main():
     ap.add_argument("--overwrite", action="store_true",
                     help="download and format again even if already saved")
     ap.add_argument("--no-format", action="store_true", help="download only, don't format")
+    ap.add_argument("--safe-names", action="store_true",
+                    help='replace : * ? " < > | in formatted file names with "-" so they work '
+                         "on Windows (default: config safe_names)")
     ap.add_argument("--retry-failed", nargs="?", const="", metavar="CSV",
                     help="retry the keys that failed (download or format) in a summary CSV "
                          f"(default: <output>/{SUMMARY_NAME}; if there is none, the "
@@ -690,16 +773,16 @@ def main():
         if not csv_path.exists():
             sys.exit(f"No summary found at {csv_path}. Pass the CSV path, -o FOLDER, "
                      f"or --run N (see 'tjlogs runs').")
-        failed = [r for r in read_summary(csv_path).values() if is_failed(r)]
+        default_site = cfg.get("default_site", "tripjack")
+        failed = [r for r in read_summary(csv_path, default_site).values() if is_failed(r)]
         if args.site is None:
-            sites = sorted({r["site"] for r in failed if r.get("site")})
+            sites = sorted({r["site"] for r in failed})
             if len(sites) > 1:
-                sys.exit(f"Failed keys come from more than one site ({', '.join(sites)}). "
-                         f"Retry one site at a time with --site NAME or --qa.")
+                retry_each_site(sites, csv_path, args)  # exits
             if sites:
                 args.site = sites[0]
-        want = args.site or cfg.get("default_site", "tripjack")
-        failed = [r for r in failed if not r.get("site") or r["site"] == want]
+        want = args.site or default_site
+        failed = [r for r in failed if r["site"] == want]
         if not failed:
             print(f"Nothing to retry: no failed keys for '{want}' in {csv_path}")
             other = next((r for r in load_runs() if r.get("failed")
@@ -736,6 +819,7 @@ def main():
     args.out = (args.out or default_out).expanduser()
     args.workers = args.workers or int(cfg.get("workers", 3))
     do_format = cfg.get("format", True) and not args.no_format
+    args.safe_names = args.safe_names or bool(cfg.get("safe_names", False))
 
     keys = read_keys(args, retry_keys)
     header, value, source, token = get_auth(site, cfg, args.clipboard)
@@ -749,15 +833,27 @@ def main():
           f"from {source}" + (f", {expiry_text(token)}" if token else "") +
           f"\nOutput: {args.out.resolve()}\n")
 
+    summary_path = args.out / SUMMARY_NAME
+    summary = read_summary(summary_path, cfg.get("default_site", "tripjack"))
+    args.stems = pick_stems(keys, site, summary)
+    renamed = [k for k in keys if args.stems[k] != k]
+    if renamed:
+        print(f"ℹ  {len(renamed)} key(s) already have files from another site here; "
+              f"saving as 'KEY ({site})': " + ", ".join(renamed[:5]) + (" …" if len(renamed) > 5 else ""))
+
     results = {}
     fmt_futures = {}
+    count_lock = threading.Lock()
 
     with ThreadPoolExecutor(max_workers=2) as fmt_pool:
 
         def handle(key):
             key, status, detail, path = run_key(key, args, (header, value), saver)
-            results[key] = [key, status, detail, "", ""]
-            say(f"⬇  [{len(results)}/{len(keys)}] {key}: {status} - {detail}")
+            # Count and print under one lock, so two downloads finishing
+            # together never show the same [n/N].
+            with count_lock:
+                results[key] = [key, status, detail, "", ""]
+                say(f"⬇  [{len(results)}/{len(keys)}] {key}: {status} - {detail}")
             if do_format and path is not None:
                 fmt_futures[key] = fmt_pool.submit(format_zip, key, path, args)
 
@@ -773,14 +869,14 @@ def main():
 
     rows = [results[k] for k in keys]
 
-    # Merge into the folder's summary: this run's keys are updated, older keys kept.
-    summary_path = args.out / SUMMARY_NAME
-    summary = read_summary(summary_path)
+    # Merge into the folder's summary: this run's keys are updated, older keys
+    # (and the same keys from other sites) kept.
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     for key, status, detail, fstatus, fdetail in rows:
-        summary.pop(key, None)  # move to the end, in this run's order
-        summary[key] = {"key": key, "site": site, "download": status, "detail": detail,
-                        "format": fstatus, "format_detail": fdetail, "time": now}
+        summary.pop((key, site), None)  # move to the end, in this run's order
+        summary[(key, site)] = {"key": key, "site": site, "download": status, "detail": detail,
+                                "format": fstatus, "format_detail": fdetail, "time": now,
+                                "file": args.stems[key]}
     write_summary(summary_path, summary)
 
     missing = [r[0] for r in rows if r[1] in ("failed", "not run")]

@@ -83,6 +83,10 @@ class DownloaderTest(unittest.TestCase):
         with open(self.out / "_summary.csv", newline="") as fh:
             return {r["key"]: r for r in csv.DictReader(fh)}
 
+    def summary_rows(self):
+        with open(self.out / "_summary.csv", newline="") as fh:
+            return list(csv.DictReader(fh))
+
     def stored(self, site="tripjack"):
         return t.stored_token(t.load_config(), site)
 
@@ -205,22 +209,82 @@ class DownloaderTest(unittest.TestCase):
         code, out = self.run_main("--retry-failed")
         self.assertIn("Nothing to retry", out)
 
-    def test_retry_failed_with_mixed_sites_needs_a_site(self):
+    def test_retry_failed_with_mixed_sites_retries_each_site(self):
         # A run where every key 404s proves nothing about the token, so it is
-        # not saved; use the environment for the token here.
-        os.environ["TJ_AUTH_TOKEN"] = GOOD
+        # not saved; use the environment for the token here. Each site is
+        # retried in a child process, so it gets the test config through env.
+        extra = {"TJ_AUTH_TOKEN": GOOD, "TJLOGS_CONFIG": str(t.CONFIG_PATH),
+                 "TJLOGS_KEYCHAIN_SERVICE": t.KEYCHAIN_SERVICE}
+        os.environ.update(extra)
         try:
             self.server.routes["MISS1"] = self.server.routes["MISS2"] = (404, "text/plain", b"")
             self.run_main("MISS1")
             self.run_main("--qa", "MISS2")
-            code, _ = self.run_main("--retry-failed")
-            self.assertIn("more than one site", str(code))
+            code, _ = self.run_main("-c", "--retry-failed", clip=GOOD)
+            self.assertIn("one site at a time", str(code))
             self.server.routes.clear()
-            code, out = self.run_main("--qa", "--retry-failed")
+            code, out = self.run_main("--retry-failed")
             self.assertEqual(code, 0, out)
-            self.assertEqual(self.server.hits, ["MISS2"])
+            self.assertIn("retrying each in turn: qa, tripjack", out)
+            self.assertEqual(sorted(self.server.hits), ["MISS1", "MISS2"])
+            self.assertEqual({r["download"] for r in self.summary_rows()}, {"ok"})
         finally:
-            del os.environ["TJ_AUTH_TOKEN"]
+            for k in extra:
+                del os.environ[k]
+
+    # ── same key on both sites (#14) ──────────────────────────────────────────
+
+    def test_same_key_on_both_sites_keeps_both(self):
+        self.run_main("-c", "K1", clip=GOOD)
+        t.save_token("qa", GOOD)
+        code, out = self.run_main("--qa", "K1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("saving as 'KEY (qa)'", out)
+        self.assertTrue((self.out / "K1.zip").exists())
+        self.assertTrue((self.out / "K1 (qa).zip").exists())
+        self.assertTrue((self.out / "K1 (qa) - Formatted Logs").is_dir())
+        rows = {(r["key"], r["site"]): r for r in self.summary_rows()}
+        self.assertEqual(set(rows), {("K1", "tripjack"), ("K1", "qa")})
+        self.assertEqual(rows[("K1", "qa")]["file"], "K1 (qa)")
+        # Running qa again finds its own files, not tripjack's.
+        code, out = self.run_main("--qa", "K1")
+        self.assertIn("already have K1 (qa).zip", out)
+        self.assertEqual(self.server.hits, [])
+
+    # ── rate limits (#16) and progress counter (#15) ─────────────────────────
+
+    def test_retry_after_header_values(self):
+        from datetime import datetime, timezone
+        from email.utils import format_datetime
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        later = format_datetime(datetime(2026, 1, 1, 0, 0, 30, tzinfo=timezone.utc), usegmt=True)
+        self.assertEqual(t.retry_after({"Retry-After": "7"}), 7)
+        self.assertEqual(t.retry_after({"Retry-After": later}, now=now), 30)
+        self.assertEqual(t.retry_after({"Retry-After": "99999"}), t.MAX_RETRY_AFTER)
+        self.assertIsNone(t.retry_after({"Retry-After": "soon"}))
+        self.assertIsNone(t.retry_after({}))
+
+    def test_429_waits_as_long_as_the_server_asks(self):
+        self.server.queue["SLOW"] = [(429, "text/plain", b"", {"Retry-After": "1"})]
+        slept = []
+        saved = t.time.sleep
+        t.time.sleep = slept.append
+        try:
+            code, out = self.run_main("-c", "SLOW", clip=GOOD)
+        finally:
+            t.time.sleep = saved
+        self.assertEqual(code, 0, out)
+        self.assertIn("rate limited (HTTP 429), waiting 1s", out)
+        self.assertEqual(slept, [1.0])
+        self.assertEqual(self.server.hits, ["SLOW", "SLOW"])
+
+    def test_progress_counter_never_repeats(self):
+        keys = [f"P{i}" for i in range(20)]
+        code, out = self.run_main("-c", "-w", "8", "--no-format", *keys, clip=GOOD)
+        self.assertEqual(code, 0, out)
+        import re
+        nums = [int(n) for n in re.findall(r"\[(\d+)/20\]", out)]
+        self.assertEqual(sorted(nums), list(range(1, 21)))
 
     # ── run history (#8) ──────────────────────────────────────────────────────
 

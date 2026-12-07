@@ -209,16 +209,25 @@ def sorter_summary(output: str) -> str:
     return f"{total} ({parts})" if parts else total
 
 
+def safe_names() -> bool:
+    """config.json "safe_names": no : * ? " < > | in output names (Windows)."""
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            return bool(json.load(f).get("safe_names", False))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def process(path: str) -> tuple[bool, str]:
     """Run the sorter on one zip. Return (ok, reason). Logs one line on
     success; the sorter's last lines only when it fails."""
     name = os.path.basename(path)
     base = name[:-4]
     out_dir = os.path.join(DOWNLOADS, f"{base} - Formatted Logs")
-    r = subprocess.run(
-        [sys.executable, SORTER, path, "--output-dir", out_dir],
-        cwd=DOWNLOADS, capture_output=True, text=True,
-    )
+    cmd = [sys.executable, SORTER, path, "--output-dir", out_dir]
+    if safe_names():
+        cmd.append("--safe-names")
+    r = subprocess.run(cmd, cwd=DOWNLOADS, capture_output=True, text=True)
     output = r.stdout + r.stderr
     if r.returncode == 0:
         log(f"✅ {name} → '{os.path.basename(out_dir)}': {sorter_summary(output)}")
