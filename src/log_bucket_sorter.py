@@ -60,6 +60,8 @@ Examples:
     python log_bucket_sorter.py ticket.zip --no-format-java --verbose
 """
 
+from __future__ import annotations
+
 import os
 import re
 import sys

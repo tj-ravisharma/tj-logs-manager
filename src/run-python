@@ -1,0 +1,54 @@
+#!/bin/bash
+# run-python - run a script with a usable Python (3.9 or newer), found at run time.
+#
+#   run-python SCRIPT.py [ARGS...]   run the script
+#   run-python --which               print the Python that would be used
+#
+# The Python found is remembered in "python_path" next to this file and
+# re-checked on every run, so upgrading or removing a Python version never
+# breaks the watcher or tjlogs: a new one is found automatically.
+# launchd gives jobs a minimal PATH, so the usual install folders are
+# searched directly.
+
+APP="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CACHE="$APP/python_path"
+
+usable() {
+  [ -n "$1" ] && [ -x "$1" ] &&
+    "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1
+}
+
+find_python() {
+  local c
+  # Newest python.org install first, then Homebrew, then anything on PATH.
+  for c in $(ls -d /Library/Frameworks/Python.framework/Versions/3.*/bin/python3 2>/dev/null | sort -V -r) \
+           /opt/homebrew/bin/python3 /usr/local/bin/python3 \
+           $(type -a -p python3 2>/dev/null); do
+    [ "$c" = /usr/bin/python3 ] && continue
+    if usable "$c"; then echo "$c"; return 0; fi
+  done
+  # Apple's python3 last, and only when the Command Line Tools are installed:
+  # otherwise calling it opens an "install developer tools" dialog.
+  if xcode-select -p >/dev/null 2>&1 && usable /usr/bin/python3; then
+    echo /usr/bin/python3; return 0
+  fi
+  return 1
+}
+
+PY="$(cat "$CACHE" 2>/dev/null)"
+if ! usable "$PY"; then
+  if ! PY="$(find_python)"; then
+    msg="Python 3.9 or newer not found. Install it from python.org or with 'brew install python'."
+    echo "❌ $msg" >&2
+    echo "$(date '+%Y-%m-%d %H:%M:%S')  ⛔ $msg" >> "$APP/watcher.log" 2>/dev/null
+    osascript -e "display notification \"$msg\" with title \"Log Sorter\"" >/dev/null 2>&1
+    exit 127
+  fi
+  echo "$PY" > "$CACHE"
+fi
+
+if [ "$1" = "--which" ]; then
+  echo "$PY"
+  exit 0
+fi
+exec "$PY" "$@"

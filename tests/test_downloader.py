@@ -1,0 +1,249 @@
+from __future__ import annotations
+
+import base64
+import contextlib
+import csv
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+from pathlib import Path
+
+from tests.helpers import FakeProbeServer, make_log_zip
+
+import tj_download as t
+
+GOOD = "GOODtoken_abcdefghijklmnop1234"
+ON_MAC = t.keychain_available()
+
+
+def jwt(exp_offset):
+    enc = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
+    payload = {"sub": "u"} if exp_offset is None else {"sub": "u", "exp": int(time.time()) + exp_offset}
+    return f"{enc({'alg': 'HS256'})}.{enc(payload)}.c2lnbmF0dXJlX3h4eHg"
+
+
+class DownloaderTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        zip_body = Path(make_log_zip(str(self.d / "sample.zip"))).read_bytes()
+        self.server = FakeProbeServer(zip_body, GOOD)
+        self.out = self.d / "out"
+        # Isolate config, Keychain entries and environment from the real ones.
+        self.patches = {"CONFIG_PATH": self.d / "config.json",
+                        "KEYCHAIN_SERVICE": f"tjlogs-test-{uuid.uuid4().hex[:8]}"}
+        self.saved = {k: getattr(t, k) for k in self.patches}
+        for k, v in self.patches.items():
+            setattr(t, k, v)
+        self.env = {k: os.environ.pop(k) for k in
+                    ("TJ_TOKEN_TRIPJACK", "TJ_TOKEN_QA", "TJ_AUTH_TOKEN", "TJ_COOKIE") if k in os.environ}
+        self.clip = ""
+        self.saved_clip = t.clipboard_text
+        t.clipboard_text = lambda: self.clip
+        self.write_config()
+
+    def tearDown(self):
+        if ON_MAC:
+            for site in ("tripjack", "qa"):
+                t.kc_delete(site)
+        t.clipboard_text = self.saved_clip
+        for k, v in self.saved.items():
+            setattr(t, k, v)
+        os.environ.update(self.env)
+        self.server.close()
+        self.tmp.cleanup()
+
+    def write_config(self, **extra):
+        cfg = {**t.DEFAULT_CONFIG, "out_dir": str(self.out), **extra}
+        cfg["sites"] = {s: {"base_url": self.server.url, "auth": "bearer", "token": ""}
+                        for s in ("tripjack", "qa")}
+        t.write_private_json(t.CONFIG_PATH, cfg)
+
+    def run_main(self, *argv, clip=""):
+        self.clip = clip
+        t.stop.clear()
+        self.server.hits.clear()
+        sys.argv = ["tj_download.py", *argv]
+        buf = io.StringIO()
+        code = 0
+        with contextlib.redirect_stdout(buf):
+            try:
+                t.main()
+            except SystemExit as e:
+                code = e.code
+        return code, buf.getvalue()
+
+    def summary(self):
+        with open(self.out / "_summary.csv", newline="") as fh:
+            return {r["key"]: r for r in csv.DictReader(fh)}
+
+    def stored(self, site="tripjack"):
+        return t.stored_token(t.load_config(), site)
+
+    # ── auth and token storage ────────────────────────────────────────────────
+
+    def test_good_clipboard_token_downloads_formats_and_is_saved(self):
+        code, out = self.run_main("-c", "K1", "K2", clip="Bearer " + GOOD)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.stored(), GOOD)
+        rows = self.summary()
+        self.assertEqual({rows[k]["format"] for k in ("K1", "K2")}, {"ok"})
+        self.assertTrue((self.out / "K1 - Formatted Logs" / "Java Backend Logs").is_dir())
+
+    def test_rejected_token_stops_after_one_request_and_is_not_saved(self):
+        code, out = self.run_main("-c", "K1", "K2", clip="BADtoken_abcdefghijklmnop1234")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.server.hits, ["K1"])
+        self.assertEqual(self.stored(), "")
+
+    def test_saved_token_is_reused_and_env_wins(self):
+        self.run_main("-c", "K1", clip=GOOD)
+        code, out = self.run_main("K2")
+        self.assertEqual(code, 0, out)
+        os.environ["TJ_TOKEN_TRIPJACK"] = "ENVtoken_wrong_abcdefghijk"
+        try:
+            code, out = self.run_main("K3")
+        finally:
+            del os.environ["TJ_TOKEN_TRIPJACK"]
+        self.assertEqual(code, 1)
+        self.assertIn("env TJ_TOKEN_TRIPJACK", out)
+
+    def test_sites_keep_separate_tokens(self):
+        self.run_main("--qa", "-c", "K1", clip=GOOD)
+        self.assertEqual(self.stored("qa"), GOOD)
+        self.assertEqual(self.stored("tripjack"), "")
+
+    def test_clipboard_without_token_is_refused(self):
+        code, _ = self.run_main("-c", "K1", clip="hello world")
+        self.assertIn("doesn't hold a token", str(code))
+        self.assertEqual(self.server.hits, [])
+
+    @unittest.skipUnless(ON_MAC, "macOS Keychain")
+    def test_keychain_store_and_migration_from_file(self):
+        cfg = t.load_config()
+        cfg["sites"]["tripjack"]["token"] = GOOD
+        t.write_private_json(t.CONFIG_PATH, cfg)
+        code, out = self.run_main("K1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Moved token", out)
+        self.assertEqual(t.kc_get("tripjack"), GOOD)
+        self.assertEqual(json.loads(t.CONFIG_PATH.read_text())["sites"]["tripjack"]["token"], "")
+
+    def test_file_store_is_owner_only(self):
+        self.write_config(token_store="file")
+        self.run_main("-c", "K1", clip=GOOD)
+        self.assertEqual(json.loads(t.CONFIG_PATH.read_text())["sites"]["tripjack"]["token"], GOOD)
+        self.assertEqual(stat.S_IMODE(t.CONFIG_PATH.stat().st_mode), 0o600)
+
+    def test_init_config_adds_missing_settings_and_keeps_existing(self):
+        t.write_private_json(t.CONFIG_PATH, {"default_site": "qa", "sites": {
+            "tripjack": {"base_url": self.server.url, "token": ""}}})
+        code, _ = self.run_main("--init-config")
+        self.assertEqual(code, 0)
+        cfg = json.loads(t.CONFIG_PATH.read_text())
+        self.assertEqual(cfg["default_site"], "qa")
+        self.assertIn("watcher", cfg)
+        self.assertIn("qa", cfg["sites"])
+
+    # ── responses ─────────────────────────────────────────────────────────────
+
+    def test_json_error_with_http_200_is_a_failure_and_token_not_saved(self):
+        self.server.routes["ERR"] = (200, "application/json", b'{"status":"error","message":"No logs"}')
+        code, out = self.run_main("-c", "ERR", clip=GOOD)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.summary()["ERR"]["download"], "failed")
+        self.assertIn("not a zip", self.summary()["ERR"]["detail"])
+        self.assertEqual(self.stored(), "")
+
+    def test_existing_zip_is_skipped_but_stale_json_is_not(self):
+        self.run_main("-c", "K1", clip=GOOD)
+        self.out.joinpath("K2.json").write_text("{}")
+        code, out = self.run_main("K1", "K2")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.server.hits, ["K2"])
+
+    # ── expiry ────────────────────────────────────────────────────────────────
+
+    def test_expired_jwt_stops_before_any_request(self):
+        self.server.good_token = jwt(-3600)
+        code, _ = self.run_main("-c", "K1", clip=self.server.good_token)
+        self.assertIn("expired", str(code))
+        self.assertEqual(self.server.hits, [])
+
+    def test_expired_jwt_with_ignore_expiry_is_tried(self):
+        self.server.good_token = jwt(-3600)
+        code, _ = self.run_main("-c", "K1", "--ignore-expiry", clip=self.server.good_token)
+        self.assertEqual(self.server.hits, ["K1"])
+
+    def test_soon_expiring_jwt_warns_and_continues(self):
+        self.server.good_token = jwt(300)
+        code, out = self.run_main("-c", "K1", clip=self.server.good_token)
+        self.assertEqual(code, 0, out)
+        self.assertIn("expires in", out)
+        self.assertIn("⚠", out)
+
+    def test_non_jwt_token_has_unknown_expiry(self):
+        code, out = self.run_main("-c", "K1", clip=GOOD)
+        self.assertIn("expiry unknown", out)
+
+    # ── retry-failed ──────────────────────────────────────────────────────────
+
+    def test_retry_failed_redoes_only_failed_keys(self):
+        self.server.routes["MISS"] = (404, "text/plain", b"")
+        self.run_main("-c", "OK1", "MISS", clip=GOOD)
+        del self.server.routes["MISS"]
+        code, out = self.run_main("--retry-failed")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.server.hits, ["MISS"])
+        self.assertEqual({r["download"] for r in self.summary().values()}, {"ok"})
+        code, out = self.run_main("--retry-failed")
+        self.assertIn("Nothing to retry", out)
+
+    def test_retry_failed_with_mixed_sites_needs_a_site(self):
+        # A run where every key 404s proves nothing about the token, so it is
+        # not saved; use the environment for the token here.
+        os.environ["TJ_AUTH_TOKEN"] = GOOD
+        try:
+            self.server.routes["MISS1"] = self.server.routes["MISS2"] = (404, "text/plain", b"")
+            self.run_main("MISS1")
+            self.run_main("--qa", "MISS2")
+            code, _ = self.run_main("--retry-failed")
+            self.assertIn("more than one site", str(code))
+            self.server.routes.clear()
+            code, out = self.run_main("--qa", "--retry-failed")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(self.server.hits, ["MISS2"])
+        finally:
+            del os.environ["TJ_AUTH_TOKEN"]
+
+    # ── keys from files ───────────────────────────────────────────────────────
+
+    def test_keys_from_csv_column_any_case(self):
+        p = self.d / "s.csv"
+        p.write_text("﻿Booking ID;Booking Key\nB1; TJS1 \nB2;\nB3;TJS2\nB4;TJS1\n", encoding="utf-8")
+        code, out = self.run_main("-c", "-f", str(p), "--column", "booking  KEY", clip=GOOD)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.server.hits, ["TJS1", "TJS2"])
+
+    def test_csv_with_header_and_no_column_is_refused(self):
+        p = self.d / "s.csv"
+        p.write_text("Key,Status\nTJS1,ok\n")
+        code, _ = self.run_main("-c", "-f", str(p), clip=GOOD)
+        self.assertIn("--column", str(code))
+        self.assertEqual(self.server.hits, [])
+
+    def test_unknown_column_lists_columns(self):
+        p = self.d / "s.csv"
+        p.write_text("Key,Status\nTJS1,ok\n")
+        code, _ = self.run_main("-f", str(p), "--column", "ticket")
+        self.assertIn("'Key', 'Status'", str(code))
+
+
+if __name__ == "__main__":
+    unittest.main()

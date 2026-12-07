@@ -8,13 +8,14 @@
 #   tjlogs token [qa|tripjack]                              save copied token (Keychain)
 #   tjlogs token clear [qa|tripjack]                        delete stored token
 #   tjlogs config                                           show config (tokens masked)
-#   tjlogs watch on|off|status|log                          Downloads watcher
+#   tjlogs watch on|off|status|log|urls                     Downloads watcher
+#   tjlogs update                                           reinstall from the source repo
+#   tjlogs --version                                        installed version
 #
 # Run "tjlogs dl -h" for all download options.
 
-PY="__PYTHON__"
-APP="$HOME/.log_bucket_sorter"
-CONFIG="${TJLOGS_CONFIG:-$APP/config.json}"
+APP="${TJLOGS_APP:-$HOME/.log_bucket_sorter}"
+PY="$APP/run-python"
 LABEL="com.user.logbucketsorter"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 DOMAIN="gui/$(id -u)"
@@ -31,11 +32,18 @@ watch_cmd() {
       if is_loaded; then launchctl bootout "$DOMAIN/$LABEL" && echo "watcher: OFF"
       else echo "watcher: already OFF"; fi ;;
     status)
-      if is_loaded; then echo "watcher: ON"; else echo "watcher: OFF"; fi ;;
+      if is_loaded; then echo "watcher: ON"; else echo "watcher: OFF"; fi
+      if py="$("$PY" --which 2>/dev/null)"; then
+        echo "python:  $py ($("$py" --version 2>&1))"
+      else
+        echo "python:  NOT FOUND - install Python 3.9+ (python.org or 'brew install python')"
+      fi ;;
+    urls)
+      exec "$PY" "$APP/watch_downloads.py" --show-config ;;
     log)
       tail -n 30 -f "$APP/watcher.log" ;;
     *)
-      echo "usage: tjlogs watch on | off | status | log"; exit 1 ;;
+      echo "usage: tjlogs watch on | off | status | log | urls"; exit 1 ;;
   esac
 }
 
@@ -53,7 +61,17 @@ case "$1" in
     exec "$PY" "$APP/tj_download.py" --show-config ;;
   watch)
     shift; watch_cmd "$@" ;;
+  update)
+    src="$(cat "$APP/SOURCE" 2>/dev/null)"
+    if [ -z "$src" ] || [ ! -f "$src/install.sh" ]; then
+      echo "No source repo recorded (installed from a zip). Unzip the new installer and run its install.sh."
+      exit 1
+    fi
+    echo "Updating from $src"
+    exec make -C "$src" install ;;
+  -v|--version|version)
+    echo "tjlogs $(cat "$APP/VERSION" 2>/dev/null || echo unknown)" ;;
   *)
-    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
     [ -z "$1" ] || [ "$1" = "-h" ] || [ "$1" = "--help" ] || exit 1 ;;
 esac

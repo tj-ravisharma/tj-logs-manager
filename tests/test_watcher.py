@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+import unittest
+
+from tests.helpers import make_log_zip
+
+import watch_downloads as w
+
+TJ_URL = "https://tripjack.com/jsp/probe/downloadAll/TJS1/false"
+
+
+class WatcherConfigTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved = (w.CONFIG_PATH, w.LOG_FILE, w.notify)
+        w.CONFIG_PATH = os.path.join(self.tmp.name, "config.json")
+        w.LOG_FILE = os.path.join(self.tmp.name, "w.log")
+        self.notes = []
+        w.notify = lambda title, msg: self.notes.append(msg)
+
+    def tearDown(self):
+        w.CONFIG_PATH, w.LOG_FILE, w.notify = self.saved
+        self.tmp.cleanup()
+
+    def write(self, cfg):
+        with open(w.CONFIG_PATH, "w") as f:
+            f.write(cfg if isinstance(cfg, str) else json.dumps(cfg))
+
+    def test_missing_config_uses_defaults_quietly(self):
+        conf = w.load_watch_config({})
+        self.assertEqual(conf["url_patterns"], w.DEFAULT_URL_PATTERNS)
+        self.assertEqual(self.notes, [])
+
+    def test_patterns_come_from_sites_plus_extras(self):
+        self.write({"sites": {"a": {"base_url": "https://tripjack.com"},
+                              "b": {"base_url": "https://qa.example.com/"}},
+                    "watcher": {"extra_url_patterns": ["files.example.org/logs"], "max_failures": 5}})
+        conf = w.load_watch_config({})
+        self.assertEqual(conf["url_patterns"], ["tripjack.com/jsp/probe/downloadAll",
+                                                "qa.example.com/jsp/probe/downloadAll",
+                                                "files.example.org/logs"])
+        self.assertEqual(conf["max_failures"], 5)
+        self.assertTrue(w.source_matches("x.zip", [TJ_URL], conf))
+        self.assertFalse(w.source_matches("x.zip", ["https://other.com/a.zip"], conf))
+
+    def test_broken_config_falls_back_and_warns_once(self):
+        self.write("{not json")
+        state = {}
+        for _ in range(3):
+            conf = w.load_watch_config(state)
+        self.assertEqual(conf["url_patterns"], w.DEFAULT_URL_PATTERNS)
+        self.assertEqual(len(self.notes), 1)
+
+    def test_name_fallback_and_match_any(self):
+        self.write({"sites": {}, "watcher": {"name_fallback": False}})
+        conf = w.load_watch_config({})
+        self.assertFalse(w.source_matches("TJS11120000135982.zip", [], conf))
+        self.write({"sites": {}, "watcher": {"name_fallback": True}})
+        self.assertTrue(w.source_matches("TJS11120000135982.zip", [], w.load_watch_config({})))
+        self.write({"sites": {}, "watcher": {"match_any_url": True}})
+        self.assertTrue(w.source_matches("x.zip", ["https://any.where/x"], w.load_watch_config({})))
+
+
+class WatcherScanTest(unittest.TestCase):
+    """scan() with fake download tags, URLs and sorter."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.dl = os.path.join(d, "dl")
+        os.makedirs(self.dl)
+        self.saved = {k: getattr(w, k) for k in
+                      ("DOWNLOADS", "STATE_FILE", "LOG_FILE", "STABLE_SECS", "notify",
+                       "quarantine_info", "where_froms", "process")}
+        w.DOWNLOADS, w.STATE_FILE, w.LOG_FILE = self.dl, os.path.join(d, "p.json"), os.path.join(d, "w.log")
+        w.STABLE_SECS = 0.05
+        self.notes, self.runs, self.ids = [], [], {}
+        w.notify = lambda title, msg: self.notes.append(msg)
+        # Download ID per file name; copies/renames reuse the original's ID.
+        w.quarantine_info = lambda p: (int(os.stat(p).st_birthtime), self.ids[os.path.basename(p)])
+        w.where_froms = lambda p: [TJ_URL]
+        self.ok = True
+        w.process = lambda p: (self.runs.append(os.path.basename(p)) or (self.ok, "" if self.ok else "boom"))
+        self.conf = {"url_patterns": w.DEFAULT_URL_PATTERNS, "match_any_url": False,
+                     "name_fallback": True, "max_failures": 3, "source": "test"}
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(w, k, v)
+        self.tmp.cleanup()
+
+    def add(self, name, download_id):
+        make_log_zip(os.path.join(self.dl, name))
+        self.ids[name] = download_id
+
+    def test_new_download_processed_once(self):
+        self.add("TJS1.zip", "ID-1")
+        state = {}
+        w.scan(state, self.conf)
+        w.scan(state, self.conf)
+        self.assertEqual(self.runs, ["TJS1.zip"])
+
+    def test_copy_and_rename_are_skipped(self):
+        self.add("TJS1.zip", "ID-1")
+        state = {}
+        w.scan(state, self.conf)
+        shutil.copy(os.path.join(self.dl, "TJS1.zip"), os.path.join(self.dl, "copy TJS1.zip"))
+        self.ids["copy TJS1.zip"] = "ID-1"
+        os.rename(os.path.join(self.dl, "TJS1.zip"), os.path.join(self.dl, "renamed TJS1.zip"))
+        self.ids["renamed TJS1.zip"] = "ID-1"
+        w.scan(state, self.conf)
+        self.assertEqual(self.runs, ["TJS1.zip"])
+
+    def test_failing_zip_gives_up_after_max_failures(self):
+        self.ok = False
+        self.add("TJS1.zip", "ID-1")
+        state = {}
+        for _ in range(6):
+            w.scan(state, {**self.conf, "max_failures": 3})
+        self.assertEqual(len(self.runs), 3)
+        self.assertEqual(len(self.notes), 2)  # first failure + gave up
+        self.assertIn("Gave up", self.notes[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -21,6 +21,8 @@ Token, first match wins:
 Each zip is formatted right after it downloads, into "<key> - Formatted Logs".
 Python 3.10+, no packages needed.
 """
+from __future__ import annotations
+
 import argparse
 import base64
 import csv
@@ -58,6 +60,14 @@ DEFAULT_CONFIG = {
     "workers": 3,
     "format": True,
     "expiry_warn_minutes": 15,          # warn when a JWT token expires sooner than this
+    # Downloads watcher: each site's "<host>/jsp/probe/downloadAll" is accepted
+    # automatically; add other URL substrings to extra_url_patterns.
+    "watcher": {
+        "extra_url_patterns": [],
+        "match_any_url": False,
+        "name_fallback": True,
+        "max_failures": 3,
+    },
     "sites": {
         "tripjack": {"base_url": "https://tripjack.com", "auth": "bearer", "token": ""},
         "qa": {"base_url": "https://qa.technogramsolutions.com", "auth": "bearer", "token": ""},
@@ -123,6 +133,7 @@ def load_config() -> dict:
     # Fill in anything missing from the defaults.
     merged = {**DEFAULT_CONFIG, **cfg}
     merged["sites"] = {**DEFAULT_CONFIG["sites"], **cfg.get("sites", {})}
+    merged["watcher"] = {**DEFAULT_CONFIG["watcher"], **(cfg.get("watcher") or {})}
     return merged
 
 
@@ -581,6 +592,8 @@ def main():
                     help="delete the stored token for the site and exit")
     ap.add_argument("--ignore-expiry", action="store_true",
                     help="try the download even if the token looks expired")
+    ap.add_argument("--init-config", action="store_true",
+                    help="add any missing settings to the config file (keeps yours) and exit")
     ap.add_argument("--show-config", action="store_true",
                     help="print the config with tokens masked and exit")
     args = ap.parse_args()
@@ -589,6 +602,10 @@ def main():
     migrate_file_tokens(cfg)
     if args.show_config:
         show_config(cfg)
+        return
+    if args.init_config:
+        write_private_json(CONFIG_PATH, cfg)
+        print(f"✔ Config up to date: {CONFIG_PATH}")
         return
 
     default_out = Path(cfg.get("out_dir", "./logs")).expanduser()

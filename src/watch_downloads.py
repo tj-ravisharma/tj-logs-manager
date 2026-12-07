@@ -6,20 +6,27 @@ Started by launchd (com.user.logbucketsorter) whenever ~/Downloads changes.
 For every new, fully downloaded .zip that contains .txt files, it runs
 log_bucket_sorter.py and writes "<zip_name> - Formatted Logs" next to the zip.
 
-Config (edit below):
-  URL_PATTERNS  - empty list  = process zips from any URL.
-                  If the browser saved no URL (incognito), the zip is
-                  processed when its name holds a TJ/TJS ticket id.
-                  non-empty   = process only zips whose download URL
-                                (macOS kMDItemWhereFroms) contains one
-                                of these substrings.
+Settings come from ~/.log_bucket_sorter/config.json (shared with tjlogs dl):
+  sites.<name>.base_url        each site's "<host>/jsp/probe/downloadAll" URL
+                               is accepted automatically
+  watcher.extra_url_patterns   more URL substrings to accept
+  watcher.match_any_url        true = accept zips from any URL
+  watcher.name_fallback        true = when the browser saved no URL
+                               (incognito), accept zips whose name holds a
+                               TJ/TJS ticket id
+  watcher.max_failures         sorter tries per zip before giving up
+The watcher reads only these settings, never the tokens. If the file is
+missing or broken, built-in defaults are used.
 
 Files:
   ~/.log_bucket_sorter/processed.json  - zips already handled
   ~/.log_bucket_sorter/watcher.log     - run log
 
-Run with --init to mark every zip already in Downloads as processed.
+  --init         mark every zip already in Downloads as processed
+  --show-config  print the settings in use
 """
+
+from __future__ import annotations
 
 import os
 import sys
@@ -30,6 +37,7 @@ import zipfile
 import plistlib
 import subprocess
 from datetime import datetime
+from urllib.parse import urlsplit
 
 # ── Config ───────────────────────────────────────────────────────────────────
 HOME          = os.path.expanduser("~")
@@ -38,15 +46,17 @@ SORTER        = os.path.join(os.path.dirname(os.path.abspath(__file__)), "log_bu
 STATE_DIR     = os.path.join(HOME, ".log_bucket_sorter")
 STATE_FILE    = os.path.join(STATE_DIR, "processed.json")
 LOG_FILE      = os.path.join(STATE_DIR, "watcher.log")
-URL_PATTERNS: list[str] = [
-    "tripjack.com/jsp/probe/downloadAll",
-    "qa.technogramsolutions.com/jsp/probe/downloadAll",
+CONFIG_PATH   = os.environ.get("TJLOGS_CONFIG", os.path.join(STATE_DIR, "config.json"))
+PROBE_PATH    = "/jsp/probe/downloadAll"
+# Used when config.json is missing or broken.
+DEFAULT_URL_PATTERNS = [
+    "tripjack.com" + PROBE_PATH,
+    "qa.technogramsolutions.com" + PROBE_PATH,
 ]
 # Fallback when the browser records no download URL (Chrome incognito,
 # some private windows): process the zip if its name holds a ticket id
 # like TJS11120000135982 or TJ1101198030147.
 NAME_FALLBACK_RE = re.compile(r"\bTJS?\d{10,}\b")
-MAX_FAILURES  = 3                     # tries per zip before giving up
 FRESH_DOWNLOAD_SECS = 120            # copy if created this long after download time
 STABLE_SECS   = 2                    # file size must not change for this long
 MAX_WAIT_SECS = 120                   # give up waiting for a growing file
@@ -124,13 +134,58 @@ def has_txt_logs(path: str) -> bool:
         return False
 
 
-def source_matches(name: str, urls: list[str]) -> bool:
-    if not URL_PATTERNS:
+def load_watch_config(state: dict | None = None) -> dict:
+    """Watcher settings from config.json. Falls back to defaults (and says so
+    once per broken file version) when the file is missing or invalid."""
+    conf = {"url_patterns": list(DEFAULT_URL_PATTERNS), "match_any_url": False,
+            "name_fallback": True, "max_failures": 3, "source": "built-in defaults"}
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            raise ValueError("top level is not an object")
+    except FileNotFoundError:
+        return conf
+    except (OSError, ValueError) as e:
+        stamp = f"{CONFIG_PATH}:{_mtime(CONFIG_PATH)}"
+        if state is None or state.get("config_warned") != stamp:
+            log(f"⚠  Can't read {CONFIG_PATH} ({e}); using built-in defaults")
+            notify("Log Sorter", "config.json is broken; using defaults (see watcher.log)")
+            if state is not None:
+                state["config_warned"] = stamp
+        return conf
+
+    patterns = []
+    for site in (cfg.get("sites") or {}).values():
+        host = urlsplit(str((site or {}).get("base_url", ""))).netloc
+        if host:
+            patterns.append(host + PROBE_PATH)
+    w = cfg.get("watcher") or {}
+    patterns += [p.strip() for p in w.get("extra_url_patterns", []) if isinstance(p, str) and p.strip()]
+    conf.update(
+        url_patterns=list(dict.fromkeys(patterns)) or conf["url_patterns"],
+        match_any_url=bool(w.get("match_any_url", False)),
+        name_fallback=bool(w.get("name_fallback", True)),
+        max_failures=max(1, int(w.get("max_failures", 3))),
+        source=CONFIG_PATH,
+    )
+    return conf
+
+
+def _mtime(path: str) -> int:
+    try:
+        return int(os.stat(path).st_mtime)
+    except OSError:
+        return 0
+
+
+def source_matches(name: str, urls: list[str], conf: dict) -> bool:
+    if conf["match_any_url"]:
         return True
     if urls:
-        return any(p in u for u in urls for p in URL_PATTERNS)
+        return any(p in u for u in urls for p in conf["url_patterns"])
     # No URL recorded (incognito / private download): match by file name.
-    return bool(NAME_FALLBACK_RE.search(name))
+    return conf["name_fallback"] and bool(NAME_FALLBACK_RE.search(name))
 
 
 def list_zips() -> list[str]:
@@ -196,6 +251,17 @@ def main() -> None:
     os.makedirs(STATE_DIR, exist_ok=True)
     state = load_state()
 
+    if "--show-config" in sys.argv:
+        conf = load_watch_config()
+        print(f"Settings from: {conf['source']}")
+        print("Accepted download URLs:" if not conf["match_any_url"] else "Accepted download URLs: any")
+        if not conf["match_any_url"]:
+            for p in conf["url_patterns"]:
+                print(f"  - {p}")
+        print(f"Incognito name fallback: {'on' if conf['name_fallback'] else 'off'}")
+        print(f"Max sorter tries per zip: {conf['max_failures']}")
+        return
+
     if "--init" in sys.argv:
         for p in list_zips():
             state[p] = file_key(p)
@@ -210,12 +276,15 @@ def main() -> None:
     # so rescan until Downloads stops changing (max 5 passes).
     for _ in range(5):
         before = os.stat(DOWNLOADS).st_mtime
-        scan(state)
+        scan(state, load_watch_config(state))
         if os.stat(DOWNLOADS).st_mtime == before:
             break
+    save_state(state)  # keeps the config-warning flag
 
 
-def scan(state: dict) -> None:
+def scan(state: dict, conf: dict | None = None) -> None:
+    conf = conf or load_watch_config(state)
+    max_failures = conf["max_failures"]
     for path in list_zips():
         try:
             key = file_key(path)
@@ -249,21 +318,21 @@ def scan(state: dict) -> None:
             continue
 
         urls = where_froms(path)
-        if not source_matches(name, urls):
+        if not source_matches(name, urls, conf):
             log(f"skip (URL not in list): {name}  {urls}")
         elif not has_txt_logs(path):
             log(f"skip (no .txt logs): {os.path.basename(path)}")
         else:
             ok, reason = process(path)
             if not ok:
-                # Count failures per file version; give up after MAX_FAILURES
+                # Count failures per file version; give up after max_failures
                 # so a broken zip doesn't notify on every Downloads change.
                 fkey = "fail:" + path
                 prev = state.get(fkey)
                 count = prev[1] + 1 if isinstance(prev, list) and prev[0] == key else 1
                 state[fkey] = [key, count]
-                if count < MAX_FAILURES:
-                    log(f"❌ Sorter failed ({count}/{MAX_FAILURES}) for {name}: {reason}")
+                if count < max_failures:
+                    log(f"❌ Sorter failed ({count}/{max_failures}) for {name}: {reason}")
                     if count == 1:
                         notify("Log Sorter", f"Failed: {name[:-4]} (will retry)")
                     save_state(state)
