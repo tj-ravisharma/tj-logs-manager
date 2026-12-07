@@ -6,7 +6,8 @@ Tools for probe logs on macOS:
   tripjack.com or qa.technogramsolutions.com, and formats each zip into
   `<key> - Formatted Logs` as soon as it arrives.
 - **Downloads watcher**: when a log zip finishes downloading in the browser
-  into `~/Downloads`, it is formatted automatically next to the zip.
+  into `~/Downloads` (or another folder you add), it is formatted
+  automatically next to the zip.
 - **`log_bucket_sorter.py`** (`tjlogs fmt`): the formatter. It reads the zip
   directly (nothing is extracted to disk) and sorts logs into Java Backend,
   JS Node and per-supplier folders, ordered by time, with pretty-printed JSON
@@ -44,6 +45,7 @@ the watcher's state, and leaves the watcher OFF if you turned it off.
 | `tjlogs token qa` / `tjlogs token clear qa` | Save the copied token / delete it |
 | `tjlogs config` | Show settings, where each token is and when it expires |
 | `tjlogs watch on\|off\|status\|log\|urls` | Control and inspect the watcher |
+| `tjlogs watch folders` / `add DIR` / `remove DIR` | Folders the watcher watches |
 | `tjlogs update` | Reinstall from this repo |
 | `tjlogs --version` | Installed version |
 
@@ -78,6 +80,10 @@ $ tjlogs runs
 
 To keep everything in one place, set `"out_dir": "~/Downloads/TJ Logs"` in
 the config.
+
+Two `tjlogs dl` runs can work at the same time, even into the same folder:
+`_summary.csv` and the run list are locked while they are updated, so no
+run's results are lost.
 
 ## Tokens
 
@@ -115,7 +121,8 @@ token like a password and clear it (`tjlogs token clear`) when you are done.
     "extra_url_patterns": [],
     "match_any_url": false,
     "name_fallback": true,
-    "max_failures": 3
+    "max_failures": 3,
+    "folders": ["~/Downloads"]
   },
   "sites": {
     "tripjack": {"base_url": "https://tripjack.com", "auth": "bearer"},
@@ -134,6 +141,13 @@ token like a password and clear it (`tjlogs token clear`) when you are done.
 - **Watcher URLs:** each site's `<host>/jsp/probe/downloadAll` is accepted
   automatically. Add other URL parts to `extra_url_patterns`. Check the list
   with `tjlogs watch urls`.
+- **Watched folders:** `~/Downloads` by default. `tjlogs watch add DIR` adds
+  a folder (for example one Chrome saves to when it asks where to save), and
+  `tjlogs watch remove DIR` removes it; both restart the watcher. Only the
+  folder itself is watched, not its subfolders. Zips already in a folder when
+  you add it are left alone. A folder inside another watched folder, or a
+  formatted output folder, is refused. Desktop, Documents and iCloud Drive
+  may need Full Disk Access for the watcher's Python (see Troubleshooting).
 - **Incognito:** when the browser saves no source URL, `name_fallback` accepts
   a zip whose name holds a TJ/TJS ticket id.
 - **Ignored zips:** copies and renames of zips already seen, and zips that did
@@ -158,7 +172,9 @@ token like a password and clear it (`tjlogs token clear`) when you are done.
 
 ## Troubleshooting
 
-- **Nothing happens after a browser download:** run `tjlogs watch log`. If it
+- **Nothing happens after a browser download:** check that the zip was saved
+  directly in a watched folder (`tjlogs watch folders`). Then run
+  `tjlogs watch log`. If it
   shows "Operation not permitted", add the Python shown by
   `tjlogs watch status` under System Settings > Privacy & Security > Full Disk
   Access, then run `tjlogs watch off` and `tjlogs watch on`.

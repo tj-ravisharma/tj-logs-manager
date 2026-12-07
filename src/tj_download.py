@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import csv
 import email.utils
 import getpass
@@ -69,6 +70,7 @@ DEFAULT_CONFIG = {
         "match_any_url": False,
         "name_fallback": True,
         "max_failures": 3,
+        "folders": ["~/Downloads"],     # change with: tjlogs watch add|remove DIR
     },
     "sites": {
         "tripjack": {"base_url": "https://tripjack.com", "auth": "bearer", "token": ""},
@@ -108,10 +110,37 @@ def say(msg):
 
 # ── Config ───────────────────────────────────────────────────────────────────
 
+try:
+    import fcntl
+except ImportError:  # Windows: no lock, same as before
+    fcntl = None
+
+
+@contextlib.contextmanager
+def locked(path: Path):
+    """Hold an exclusive lock on the hidden ".<name>.lock" while a file is read, changed
+    and written back, so two runs at once don't lose each other's changes."""
+    if fcntl is None:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name("." + path.name + ".lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def tmp_name(path: Path) -> Path:
+    """A temporary file next to path, unique per process and thread."""
+    return path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+
+
 def write_private_json(path: Path, data: dict) -> None:
     """Write JSON readable only by the current user (mode 600), atomically."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = tmp_name(path)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2)
@@ -477,7 +506,7 @@ def pick_stems(keys, site: str, summary: dict) -> dict:
 
 
 def write_summary(path: Path, rows: dict) -> None:
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = tmp_name(path)
     with open(tmp, "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=SUMMARY_FIELDS, extrasaction="ignore", restval="")
         w.writeheader()
@@ -505,12 +534,13 @@ def load_runs() -> list:
 
 def record_run(entry: dict) -> None:
     """Add a run, newest first; one entry per output folder; keep MAX_RUNS."""
-    runs = [r for r in load_runs() if r.get("out") != entry["out"]]
-    runs.insert(0, entry)
     path = runs_path()
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(runs[:MAX_RUNS], indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    with locked(path):
+        runs = [r for r in load_runs() if r.get("out") != entry["out"]]
+        runs.insert(0, entry)
+        tmp = tmp_name(path)
+        tmp.write_text(json.dumps(runs[:MAX_RUNS], indent=2), encoding="utf-8")
+        os.replace(tmp, path)
 
 
 def short_path(p: str) -> str:
@@ -870,14 +900,18 @@ def main():
     rows = [results[k] for k in keys]
 
     # Merge into the folder's summary: this run's keys are updated, older keys
-    # (and the same keys from other sites) kept.
+    # (and the same keys from other sites) kept. Read again under the lock, so
+    # rows written meanwhile by another run into this folder are kept too.
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    for key, status, detail, fstatus, fdetail in rows:
-        summary.pop((key, site), None)  # move to the end, in this run's order
-        summary[(key, site)] = {"key": key, "site": site, "download": status, "detail": detail,
-                                "format": fstatus, "format_detail": fdetail, "time": now,
-                                "file": args.stems[key]}
-    write_summary(summary_path, summary)
+    with locked(summary_path):
+        summary = read_summary(summary_path, cfg.get("default_site", "tripjack"))
+        for key, status, detail, fstatus, fdetail in rows:
+            summary.pop((key, site), None)  # move to the end, in this run's order
+            summary[(key, site)] = {"key": key, "site": site, "download": status,
+                                    "detail": detail, "format": fstatus,
+                                    "format_detail": fdetail, "time": now,
+                                    "file": args.stems[key]}
+        write_summary(summary_path, summary)
 
     missing = [r[0] for r in rows if r[1] in ("failed", "not run")]
     fmt_failed = [r[0] for r in rows if r[3] == "failed"]

@@ -2,7 +2,8 @@
 """
 Downloads watcher for log_bucket_sorter.py.
 
-Started by launchd (com.user.logbucketsorter) whenever ~/Downloads changes.
+Started by launchd (com.user.logbucketsorter) whenever a watched folder
+changes (default: ~/Downloads; only the folder itself, not its subfolders).
 For every new, fully downloaded .zip that contains .txt files, it runs
 log_bucket_sorter.py and writes "<zip_name> - Formatted Logs" next to the zip.
 
@@ -15,6 +16,7 @@ Settings come from ~/.log_bucket_sorter/config.json (shared with tjlogs dl):
                                (incognito), accept zips whose name holds a
                                TJ/TJS ticket id
   watcher.max_failures         sorter tries per zip before giving up
+  watcher.folders              folders to watch (default ["~/Downloads"])
 The watcher reads only these settings, never the tokens. If the file is
 missing or broken, built-in defaults are used.
 
@@ -23,8 +25,12 @@ Files:
   ~/.log_bucket_sorter/watcher.log     - run log, one line per zip
                                          (rotated at 1 MB, 2 old copies kept)
 
-  --init         mark every zip already in Downloads as processed
-  --show-config  print the settings in use
+  --init                mark every zip already in the watched folders as processed
+  --show-config         print the settings in use
+  --list-folders        print the watched folders
+  --add-folder DIR      watch DIR too (its existing zips are left alone)
+  --remove-folder DIR   stop watching DIR
+  --write-plist         write the launchd agent for the watched folders
 """
 
 from __future__ import annotations
@@ -36,6 +42,7 @@ import json
 import time
 import zipfile
 import plistlib
+import stat
 import subprocess
 from datetime import datetime
 from urllib.parse import urlsplit
@@ -64,6 +71,12 @@ MAX_WAIT_SECS = 120                   # give up waiting for a growing file
 MAX_LOG_BYTES = 1_000_000             # rotate a log file past this size
 LOG_GENERATIONS = 2                   # keep watcher.log.1 and watcher.log.2
 FORGET_GONE_DAYS = 90                 # keep download IDs of deleted zips this long
+LABEL         = "com.user.logbucketsorter"
+PLIST_PATH    = os.environ.get("TJLOGS_PLIST",
+                               os.path.join(HOME, "Library", "LaunchAgents", LABEL + ".plist"))
+APP_DIR       = os.path.dirname(os.path.abspath(__file__))
+# Folders that may need Full Disk Access for the watcher's Python.
+PROTECTED_DIRS = ("Desktop", "Documents", os.path.join("Library", "Mobile Documents"))
 
 
 def log(msg: str) -> None:
@@ -142,7 +155,8 @@ def load_watch_config(state: dict | None = None) -> dict:
     """Watcher settings from config.json. Falls back to defaults (and says so
     once per broken file version) when the file is missing or invalid."""
     conf = {"url_patterns": list(DEFAULT_URL_PATTERNS), "match_any_url": False,
-            "name_fallback": True, "max_failures": 3, "source": "built-in defaults"}
+            "name_fallback": True, "max_failures": 3, "folders": [DOWNLOADS],
+            "source": "built-in defaults"}
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
             cfg = json.load(f)
@@ -171,9 +185,22 @@ def load_watch_config(state: dict | None = None) -> dict:
         match_any_url=bool(w.get("match_any_url", False)),
         name_fallback=bool(w.get("name_fallback", True)),
         max_failures=max(1, int(w.get("max_failures", 3))),
+        folders=folder_list(w.get("folders")),
         source=CONFIG_PATH,
     )
     return conf
+
+
+def norm_folder(path: str) -> str:
+    return os.path.realpath(os.path.expanduser(str(path).strip()))
+
+
+def folder_list(value) -> list[str]:
+    """Watched folders from the config value; ~/Downloads when none are set."""
+    if not isinstance(value, list):
+        return [DOWNLOADS]
+    folders = [norm_folder(p) for p in value if isinstance(p, str) and p.strip()]
+    return list(dict.fromkeys(folders)) or [DOWNLOADS]
 
 
 def _mtime(path: str) -> int:
@@ -192,12 +219,23 @@ def source_matches(name: str, urls: list[str], conf: dict) -> bool:
     return conf["name_fallback"] and bool(NAME_FALLBACK_RE.search(name))
 
 
-def list_zips() -> list[str]:
-    return sorted(
-        os.path.join(DOWNLOADS, n) for n in os.listdir(DOWNLOADS)
-        if n.lower().endswith(".zip") and not n.startswith(".")
-        and not n.lower().endswith(" - formatted logs.zip")
-    )
+def list_zips(folders: list[str] | None = None) -> list[str]:
+    """Zips directly inside the watched folders (not in subfolders).
+    A folder that is missing or can't be read is skipped."""
+    zips = []
+    for folder in folders or [DOWNLOADS]:
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        zips += [os.path.join(folder, n) for n in names
+                 if n.lower().endswith(".zip") and not n.startswith(".")
+                 and not n.lower().endswith(" - formatted logs.zip")]
+    return sorted(zips)
+
+
+def folders_mtime(folders: list[str]) -> tuple:
+    return tuple(_mtime(f) for f in folders)
 
 
 def sorter_summary(output: str) -> str:
@@ -223,11 +261,12 @@ def process(path: str) -> tuple[bool, str]:
     success; the sorter's last lines only when it fails."""
     name = os.path.basename(path)
     base = name[:-4]
-    out_dir = os.path.join(DOWNLOADS, f"{base} - Formatted Logs")
+    folder = os.path.dirname(path)
+    out_dir = os.path.join(folder, f"{base} - Formatted Logs")
     cmd = [sys.executable, SORTER, path, "--output-dir", out_dir]
     if safe_names():
         cmd.append("--safe-names")
-    r = subprocess.run(cmd, cwd=DOWNLOADS, capture_output=True, text=True)
+    r = subprocess.run(cmd, cwd=folder, capture_output=True, text=True)
     output = r.stdout + r.stderr
     if r.returncode == 0:
         log(f"✅ {name} → '{os.path.basename(out_dir)}': {sorter_summary(output)}")
@@ -324,6 +363,133 @@ def is_fresh_download(path: str, q_time: int) -> bool:
     return born - q_time <= FRESH_DOWNLOAD_SECS
 
 
+# ── Watched folders: config edits and the launchd agent ──────────────────────
+
+def read_config_file() -> dict:
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{CONFIG_PATH}: top level is not an object")
+    return cfg
+
+
+def write_config_file(cfg: dict) -> None:
+    """Same format as tjlogs: mode 600 (it may hold tokens), written atomically."""
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    tmp = f"{CONFIG_PATH}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
+    os.replace(tmp, CONFIG_PATH)
+
+
+def short(path: str) -> str:
+    return "~" + path[len(HOME):] if path == HOME or path.startswith(HOME + os.sep) else path
+
+
+def _inside(child: str, parent: str) -> bool:
+    return child == parent or child.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+def folder_problem(folder: str, others: list[str]) -> str | None:
+    """Why folder can't be watched, or None."""
+    if not os.path.isdir(folder):
+        return f"{short(folder)} is not a folder"
+    if re.search(r" - (Formatted Logs|Extracted)$", os.path.basename(folder), re.I):
+        return f"{short(folder)} is a log tools output folder"
+    for o in others:
+        if _inside(folder, o) or _inside(o, folder):
+            return (f"{short(folder)} and {short(o)} are inside one another; "
+                    f"watch only one of them")
+    return None
+
+
+def set_folders(folders: list[str]) -> None:
+    cfg = read_config_file()
+    w = cfg.get("watcher")
+    if not isinstance(w, dict):
+        w = cfg["watcher"] = {}
+    w["folders"] = [short(f) for f in folders]
+    write_config_file(cfg)
+
+
+def add_folder(path: str) -> int:
+    folder = norm_folder(path)
+    folders = load_watch_config()["folders"]
+    if folder in folders:
+        print(f"Already watched: {short(folder)}")
+        return 0
+    problem = folder_problem(folder, folders)
+    if problem:
+        print(f"❌ {problem}")
+        return 1
+    set_folders(folders + [folder])
+    # Zips already there are old: leave them alone, as on first install.
+    state = load_state()
+    for p in list_zips([folder]):
+        state[p] = file_key(p)
+        q = quarantine_info(p)
+        if q:
+            state["q:" + q[1]] = p
+    save_state(state)
+    print(f"✔ Watching {short(folder)}  (zips already there are left alone)")
+    if any(_inside(folder, os.path.join(HOME, d)) for d in PROTECTED_DIRS):
+        print("  macOS may block the watcher here. If zips aren't formatted, add the Python\n"
+              "  shown by 'tjlogs watch status' under System Settings > Privacy & Security >\n"
+              "  Full Disk Access.")
+    return 0
+
+
+def remove_folder(path: str) -> int:
+    folder = norm_folder(path)
+    folders = load_watch_config()["folders"]
+    if folder not in folders:
+        print(f"Not watched: {short(folder)}")
+        return 1
+    rest = [f for f in folders if f != folder]
+    if not rest:
+        print("❌ That is the last watched folder. Turn the watcher off instead: tjlogs watch off")
+        return 1
+    set_folders(rest)
+    print(f"✔ Stopped watching {short(folder)}")
+    return 0
+
+
+def list_folders() -> None:
+    for f in load_watch_config()["folders"]:
+        print(f"  {short(f)}" + ("" if os.path.isdir(f) else "   (missing)"))
+
+
+def write_plist() -> None:
+    """launchd agent that runs the watcher when any watched folder changes."""
+    plist = {
+        "Label": LABEL,
+        "ProgramArguments": ["/bin/bash", os.path.join(APP_DIR, "run-python"),
+                             os.path.join(APP_DIR, "watch_downloads.py")],
+        "WatchPaths": load_watch_config()["folders"],
+        "ThrottleInterval": 5,
+        "StandardOutPath": os.path.join(STATE_DIR, "launchd.out.log"),
+        "StandardErrorPath": os.path.join(STATE_DIR, "launchd.err.log"),
+    }
+    os.makedirs(os.path.dirname(PLIST_PATH), exist_ok=True)
+    tmp = PLIST_PATH + ".tmp"
+    with open(tmp, "wb") as f:
+        plistlib.dump(plist, f)
+    os.replace(tmp, PLIST_PATH)
+
+
+def arg_after(flag: str) -> str:
+    i = sys.argv.index(flag)
+    if i + 1 >= len(sys.argv):
+        sys.exit(f"{flag} needs a folder")
+    return sys.argv[i + 1]
+
+
 def main() -> None:
     os.makedirs(STATE_DIR, exist_ok=True)
     state = load_state()
@@ -337,16 +503,29 @@ def main() -> None:
                 print(f"  - {p}")
         print(f"Incognito name fallback: {'on' if conf['name_fallback'] else 'off'}")
         print(f"Max sorter tries per zip: {conf['max_failures']}")
+        print("Watched folders:")
+        list_folders()
         return
+    if "--list-folders" in sys.argv:
+        list_folders()
+        return
+    if "--write-plist" in sys.argv:
+        write_plist()
+        return
+    if "--add-folder" in sys.argv:
+        sys.exit(add_folder(arg_after("--add-folder")))
+    if "--remove-folder" in sys.argv:
+        sys.exit(remove_folder(arg_after("--remove-folder")))
 
     if "--init" in sys.argv:
-        for p in list_zips():
+        folders = load_watch_config()["folders"]
+        for p in list_zips(folders):
             state[p] = file_key(p)
             q = quarantine_info(p)
             if q:
                 state["q:" + q[1]] = p
         save_state(state)
-        log(f"Init: marked {len(list_zips())} existing zips as processed")
+        log(f"Init: marked {len(list_zips(folders))} existing zips as processed")
         return
 
     rotate_logs()
@@ -354,11 +533,12 @@ def main() -> None:
         save_state(state)
 
     # launchd does not re-trigger for changes made while this job runs,
-    # so rescan until Downloads stops changing (max 5 passes).
+    # so rescan until the folders stop changing (max 5 passes).
     for _ in range(5):
-        before = os.stat(DOWNLOADS).st_mtime
-        scan(state, load_watch_config(state))
-        if os.stat(DOWNLOADS).st_mtime == before:
+        conf = load_watch_config(state)
+        before = folders_mtime(conf["folders"])
+        scan(state, conf)
+        if folders_mtime(conf["folders"]) == before:
             break
     save_state(state)  # keeps the config-warning flag
 
@@ -366,7 +546,7 @@ def main() -> None:
 def scan(state: dict, conf: dict | None = None) -> None:
     conf = conf or load_watch_config(state)
     max_failures = conf["max_failures"]
-    for path in list_zips():
+    for path in list_zips(conf.get("folders")):
         try:
             key = file_key(path)
         except OSError:

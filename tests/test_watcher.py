@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import plistlib
+import stat
 import shutil
 import tempfile
 import unittest
@@ -204,6 +208,94 @@ class WatcherHousekeepingTest(unittest.TestCase):
         # ...and forgotten after 91.
         w.prune_state(state, now=t0 + 91 * 86400)
         self.assertNotIn("q:GONE", state)
+
+
+class WatchedFoldersTest(unittest.TestCase):
+    """Several watched folders, adding/removing them, and the plist (#6)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = os.path.realpath(self.tmp.name)
+        self.saved = {k: getattr(w, k) for k in
+                      ("DOWNLOADS", "STATE_DIR", "STATE_FILE", "LOG_FILE", "CONFIG_PATH",
+                       "PLIST_PATH", "STABLE_SECS", "notify", "quarantine_info",
+                       "where_froms", "process")}
+        self.a, self.b = os.path.join(d, "dl"), os.path.join(d, "tickets")
+        os.makedirs(self.a)
+        os.makedirs(self.b)
+        w.DOWNLOADS, w.STATE_DIR = self.a, d
+        w.STATE_FILE, w.LOG_FILE = os.path.join(d, "p.json"), os.path.join(d, "w.log")
+        w.CONFIG_PATH, w.PLIST_PATH = os.path.join(d, "config.json"), os.path.join(d, "agent.plist")
+        w.STABLE_SECS = 0.05
+        w.notify = lambda *a: None
+        self.ids = {}
+        w.quarantine_info = lambda p: (int(os.stat(p).st_birthtime), self.ids.setdefault(p, p))
+        w.where_froms = lambda p: [TJ_URL]
+        self.runs = []
+        w.process = lambda p: (self.runs.append(p) or (True, ""))
+        self.out = io.StringIO()
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(w, k, v)
+        self.tmp.cleanup()
+
+    def quiet(self, fn, *args):
+        with contextlib.redirect_stdout(self.out):
+            return fn(*args)
+
+    def test_default_is_downloads(self):
+        self.assertEqual(w.load_watch_config()["folders"], [self.a])
+
+    def test_added_folder_is_watched_and_its_old_zips_left_alone(self):
+        old = make_log_zip(os.path.join(self.b, "TJS0.zip"))
+        self.assertEqual(self.quiet(w.add_folder, self.b), 0)
+        conf = w.load_watch_config()
+        self.assertEqual(conf["folders"], [self.a, self.b])
+        state = w.load_state()
+        self.assertIn(old, state)
+        new_a = make_log_zip(os.path.join(self.a, "TJS1.zip"))
+        new_b = make_log_zip(os.path.join(self.b, "TJS2.zip"))
+        w.scan(state, conf)
+        w.scan(state, conf)
+        self.assertEqual(sorted(self.runs), sorted([new_a, new_b]))
+        # Config keeps ~ paths readable and stays private.
+        self.assertEqual(stat.S_IMODE(os.stat(w.CONFIG_PATH).st_mode), 0o600)
+
+    def test_nested_and_output_folders_are_refused(self):
+        inner = os.path.join(self.a, "sub")
+        out = os.path.join(self.b, "TJS1 - Formatted Logs")
+        os.makedirs(inner)
+        os.makedirs(out)
+        self.assertEqual(self.quiet(w.add_folder, inner), 1)
+        self.assertEqual(self.quiet(w.add_folder, out), 1)
+        self.assertEqual(self.quiet(w.add_folder, os.path.join(self.b, "nope")), 1)
+        self.assertIn("inside one another", self.out.getvalue())
+        self.assertEqual(w.load_watch_config()["folders"], [self.a])
+
+    def test_remove_folder_but_never_the_last(self):
+        self.quiet(w.add_folder, self.b)
+        self.assertEqual(self.quiet(w.remove_folder, self.a), 0)
+        self.assertEqual(w.load_watch_config()["folders"], [self.b])
+        self.assertEqual(self.quiet(w.remove_folder, self.b), 1)
+        self.assertEqual(w.load_watch_config()["folders"], [self.b])
+
+    def test_plist_watches_every_folder(self):
+        self.quiet(w.add_folder, self.b)
+        w.write_plist()
+        with open(w.PLIST_PATH, "rb") as f:
+            plist = plistlib.load(f)
+        self.assertEqual(plist["WatchPaths"], [self.a, self.b])
+        self.assertEqual(plist["Label"], w.LABEL)
+        self.assertTrue(plist["ProgramArguments"][-1].endswith("watch_downloads.py"))
+
+    def test_output_goes_next_to_the_zip(self):
+        w.process = self.saved["process"]
+        z = make_log_zip(os.path.join(self.b, "TJS3.zip"))
+        ok, _ = w.process(z)
+        self.assertTrue(ok)
+        self.assertTrue(os.path.isdir(os.path.join(self.b, "TJS3 - Formatted Logs")))
+        self.assertFalse(os.path.exists(os.path.join(self.a, "TJS3 - Formatted Logs")))
 
 
 if __name__ == "__main__":

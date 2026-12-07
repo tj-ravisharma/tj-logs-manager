@@ -286,6 +286,39 @@ class DownloaderTest(unittest.TestCase):
         nums = [int(n) for n in re.findall(r"\[(\d+)/20\]", out)]
         self.assertEqual(sorted(nums), list(range(1, 21)))
 
+    # ── parallel runs (#7) ───────────────────────────────────────────────────
+
+    def test_parallel_record_run_loses_nothing(self):
+        import threading
+        saved = t.MAX_RUNS
+        t.MAX_RUNS = 1000
+        try:
+            def worker(n):
+                for i in range(50):
+                    t.record_run({"out": f"/x/{n}/{i}", "time": "", "site": "tripjack"})
+            threads = [threading.Thread(target=worker, args=(n,)) for n in range(2)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            self.assertEqual(len(t.load_runs()), 100)
+        finally:
+            t.MAX_RUNS = saved
+
+    def test_two_runs_into_one_folder_keep_all_summary_rows(self):
+        import subprocess
+        env = {**os.environ, "TJ_AUTH_TOKEN": GOOD, "TJLOGS_CONFIG": str(t.CONFIG_PATH),
+               "TJLOGS_KEYCHAIN_SERVICE": t.KEYCHAIN_SERVICE}
+        script = str(Path(t.__file__).resolve())
+        procs = [subprocess.Popen([sys.executable, script, "--no-format",
+                                   *[f"{p}{i}" for i in range(10)]],
+                                  env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                 for p in ("A", "B")]
+        for proc in procs:
+            self.assertEqual(proc.wait(timeout=60), 0)
+        self.assertEqual(len(self.summary_rows()), 20)
+        self.assertFalse(list(self.out.glob("*.tmp")))
+
     # ── run history (#8) ──────────────────────────────────────────────────────
 
     def test_runs_are_recorded_newest_first_one_per_folder(self):

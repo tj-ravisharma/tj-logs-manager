@@ -2,7 +2,8 @@
 # Installs (or updates) the log tools for the current user:
 #   ~/.log_bucket_sorter/   scripts, config.json, watcher state and logs
 #   tjlogs, logwatch        commands on PATH (links into ~/.log_bucket_sorter)
-#   launchd agent           Downloads watcher
+#   launchd agent           watcher for ~/Downloads (and any folders added with
+#                           "tjlogs watch add DIR")
 #
 # Usage:  bash install.sh        (or "make install" from the repo)
 # Safe to run again: config.json, tokens and watcher state are kept, and the
@@ -63,32 +64,8 @@ echo "✔ Config: $APP/config.json (your settings and tokens kept)"
 # ── 5. launchd agent: runs the watcher through run-python ────────────────────
 HAD_PLIST=0; [ -f "$PLIST" ] && HAD_PLIST=1
 WAS_ON=0; launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 && WAS_ON=1
-cat > "$PLIST" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>$LABEL</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/bin/bash</string>
-        <string>$APP/run-python</string>
-        <string>$APP/watch_downloads.py</string>
-    </array>
-    <key>WatchPaths</key>
-    <array>
-        <string>$HOME/Downloads</string>
-    </array>
-    <key>ThrottleInterval</key>
-    <integer>5</integer>
-    <key>StandardOutPath</key>
-    <string>$APP/launchd.out.log</string>
-    <key>StandardErrorPath</key>
-    <string>$APP/launchd.err.log</string>
-</dict>
-</plist>
-EOF
+# Built from the watched folders in config.json (tjlogs watch add|remove DIR).
+"$APP/run-python" "$APP/watch_downloads.py" --write-plist
 plutil -lint "$PLIST" >/dev/null
 echo "✔ Agent: $PLIST"
 

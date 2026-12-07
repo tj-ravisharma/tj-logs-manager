@@ -10,6 +10,7 @@
 #   tjlogs token clear [qa|tripjack]                        delete stored token
 #   tjlogs config                                           show config (tokens masked)
 #   tjlogs watch on|off|status|log|urls                     Downloads watcher
+#   tjlogs watch folders | add DIR | remove DIR             folders the watcher watches
 #   tjlogs update                                           reinstall from the source repo
 #   tjlogs --version                                        installed version
 #
@@ -34,6 +35,7 @@ watch_cmd() {
       else echo "watcher: already OFF"; fi ;;
     status)
       if is_loaded; then echo "watcher: ON"; else echo "watcher: OFF"; fi
+      echo "folders:"; "$PY" "$APP/watch_downloads.py" --list-folders
       if py="$("$PY" --which 2>/dev/null)"; then
         echo "python:  $py ($("$py" --version 2>&1))"
       else
@@ -41,10 +43,24 @@ watch_cmd() {
       fi ;;
     urls)
       exec "$PY" "$APP/watch_downloads.py" --show-config ;;
+    folders)
+      echo "Watched folders (top level only, not subfolders):"
+      exec "$PY" "$APP/watch_downloads.py" --list-folders ;;
+    add|remove)
+      [ -n "$2" ] || { echo "usage: tjlogs watch $1 DIR"; exit 1; }
+      "$PY" "$APP/watch_downloads.py" "--$1-folder" "$2" || exit $?
+      "$PY" "$APP/watch_downloads.py" --write-plist || exit $?
+      if is_loaded; then
+        launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null
+        launchctl bootstrap "$DOMAIN" "$PLIST" && echo "watcher: restarted, now watching:"
+      else
+        echo "watcher: OFF (turn on with: tjlogs watch on). Watched folders:"
+      fi
+      "$PY" "$APP/watch_downloads.py" --list-folders ;;
     log)
       tail -n 30 -f "$APP/watcher.log" ;;
     *)
-      echo "usage: tjlogs watch on | off | status | log | urls"; exit 1 ;;
+      echo "usage: tjlogs watch on | off | status | log | urls | folders | add DIR | remove DIR"; exit 1 ;;
   esac
 }
 
@@ -75,6 +91,6 @@ case "$1" in
   -v|--version|version)
     echo "tjlogs $(cat "$APP/VERSION" 2>/dev/null || echo unknown)" ;;
   *)
-    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
     [ -z "$1" ] || [ "$1" = "-h" ] || [ "$1" = "--help" ] || exit 1 ;;
 esac
