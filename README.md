@@ -226,6 +226,10 @@ exits with 1 if anything is broken.
   `/Applications/Python 3.x/`. The tools fall back to macOS's own
   certificates (`/etc/ssl/cert.pem`), so this only matters if that file is
   missing; `tjlogs doctor` shows which certificates are used.
+- **No notifications:** run `tjlogs watch notify`. If nothing shows, open
+  System Settings > Notifications > Log Sorter and turn on Allow
+  Notifications (answering "Don't Allow" to the first prompt turns them off).
+  Also check that no Focus mode is on.
 - **Python not found:** install it from python.org or with
   `brew install python`. Nothing needs reinstalling afterwards.
 
