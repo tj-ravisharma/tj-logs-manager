@@ -1,0 +1,10 @@
+# Never commit secrets, state or logs
+config.json
+*.log
+processed.json
+python_path
+VERSION
+dist/
+__pycache__/
+*.pyc
+.DS_Store

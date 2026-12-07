@@ -1,0 +1,59 @@
+#!/bin/bash
+# tjlogs - download, format and watch probe logs
+#
+#   tjlogs dl KEY... [-f keys.txt] [--qa] [-c] [-o DIR]   bulk download + format
+#   tjlogs dl -f sheet.csv --column "Booking Key"           keys from a CSV column (any case)
+#   tjlogs dl --retry-failed [CSV] [-o DIR]                 redo failed keys from _summary.csv
+#   tjlogs fmt FILE.zip [--verbose]                         format one zip or folder
+#   tjlogs token [qa|tripjack]                              save copied token (Keychain)
+#   tjlogs token clear [qa|tripjack]                        delete stored token
+#   tjlogs config                                           show config (tokens masked)
+#   tjlogs watch on|off|status|log                          Downloads watcher
+#
+# Run "tjlogs dl -h" for all download options.
+
+PY="__PYTHON__"
+APP="$HOME/.log_bucket_sorter"
+CONFIG="${TJLOGS_CONFIG:-$APP/config.json}"
+LABEL="com.user.logbucketsorter"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+DOMAIN="gui/$(id -u)"
+
+watch_cmd() {
+  is_loaded() { launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; }
+  case "$1" in
+    on|start)
+      launchctl enable "$DOMAIN/$LABEL"
+      if is_loaded; then echo "watcher: already ON"
+      else launchctl bootstrap "$DOMAIN" "$PLIST" && echo "watcher: ON  (watching ~/Downloads)"; fi ;;
+    off|stop)
+      launchctl disable "$DOMAIN/$LABEL"
+      if is_loaded; then launchctl bootout "$DOMAIN/$LABEL" && echo "watcher: OFF"
+      else echo "watcher: already OFF"; fi ;;
+    status)
+      if is_loaded; then echo "watcher: ON"; else echo "watcher: OFF"; fi ;;
+    log)
+      tail -n 30 -f "$APP/watcher.log" ;;
+    *)
+      echo "usage: tjlogs watch on | off | status | log"; exit 1 ;;
+  esac
+}
+
+case "$1" in
+  dl|download)
+    shift; exec "$PY" "$APP/tj_download.py" "$@" ;;
+  fmt|format)
+    shift; exec "$PY" "$APP/log_bucket_sorter.py" "$@" ;;
+  token)
+    shift; action="--set-token"
+    if [ "$1" = "clear" ]; then action="--clear-token"; shift; fi
+    if [ -n "$1" ]; then exec "$PY" "$APP/tj_download.py" "$action" --site "$1"
+    else exec "$PY" "$APP/tj_download.py" "$action"; fi ;;
+  config)
+    exec "$PY" "$APP/tj_download.py" --show-config ;;
+  watch)
+    shift; watch_cmd "$@" ;;
+  *)
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+    [ -z "$1" ] || [ "$1" = "-h" ] || [ "$1" = "--help" ] || exit 1 ;;
+esac

@@ -1,0 +1,705 @@
+#!/usr/bin/env python3
+"""Bulk-download probe logs ("Download All") and format them with log_bucket_sorter.py.
+
+  tjlogs dl TJS11120000135982 TJ1101198030147     (tripjack.com, the default site)
+  tjlogs dl --qa TJS11120000135982                  (qa.technogramsolutions.com)
+  tjlogs dl -f keys.txt -c                          (keys from a file, token from clipboard)
+
+Sites: tripjack, qa  (base URLs and auth type are set in the config file)
+
+Token, first match wins:
+  1. -c / --clipboard     the token you last copied. It is saved to the config file
+                          once the site accepts it (Keychain or config file),
+                          so later runs need no -c.
+  2. environment          TJ_TOKEN_TRIPJACK / TJ_TOKEN_QA, else TJ_AUTH_TOKEN
+                          (or TJ_COOKIE: a full Cookie header copied from the browser)
+  3. stored token         macOS Keychain (service "tjlogs", account = site) when
+                          "token_store" is "keychain" (the default on macOS),
+                          else sites.<site>.token in ~/.log_bucket_sorter/config.json
+  4. hidden prompt
+
+Each zip is formatted right after it downloads, into "<key> - Formatted Logs".
+Python 3.10+, no packages needed.
+"""
+import argparse
+import base64
+import csv
+import getpass
+import http.client
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+APP_DIR = Path(__file__).resolve().parent
+SORTER = APP_DIR / "log_bucket_sorter.py"
+CONFIG_PATH = Path(os.environ.get("TJLOGS_CONFIG",
+                                  Path.home() / ".log_bucket_sorter" / "config.json"))
+
+KEYCHAIN_SERVICE = os.environ.get("TJLOGS_KEYCHAIN_SERVICE", "tjlogs")
+SAFE_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+DEFAULT_CONFIG = {
+    "default_site": "tripjack",
+    "token_store": "keychain",          # "keychain" (macOS) or "file"
+    "out_dir": "./logs",
+    "workers": 3,
+    "format": True,
+    "expiry_warn_minutes": 15,          # warn when a JWT token expires sooner than this
+    "sites": {
+        "tripjack": {"base_url": "https://tripjack.com", "auth": "bearer", "token": ""},
+        "qa": {"base_url": "https://qa.technogramsolutions.com", "auth": "bearer", "token": ""},
+    },
+}
+
+KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
+TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{20,}")
+stop = threading.Event()
+print_lock = threading.Lock()
+
+
+class AuthError(Exception):
+    pass
+
+
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """Re-send credentials only when a redirect stays on the same scheme and host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urlsplit(req.full_url)[:2] == urlsplit(newurl)[:2]:
+            for name, value in req.unredirected_hdrs.items():
+                if name in ("Cookie", "Authorization"):
+                    new.add_unredirected_header(name, value)
+        return new
+
+
+opener = urllib.request.build_opener(SafeRedirect)
+
+
+def say(msg):
+    with print_lock:
+        print(msg, flush=True)
+
+
+# ── Config ───────────────────────────────────────────────────────────────────
+
+def write_private_json(path: Path, data: dict) -> None:
+    """Write JSON readable only by the current user (mode 600), atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def load_config() -> dict:
+    if not CONFIG_PATH.exists():
+        write_private_json(CONFIG_PATH, DEFAULT_CONFIG)
+        print(f"Created config file: {CONFIG_PATH}")
+    mode = stat.S_IMODE(CONFIG_PATH.stat().st_mode)
+    if mode & 0o077:
+        os.chmod(CONFIG_PATH, 0o600)
+        print(f"⚠  {CONFIG_PATH} was readable by others; changed it to owner-only (600).")
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        sys.exit(f"Config file is not valid JSON ({CONFIG_PATH}): {e}")
+    # Fill in anything missing from the defaults.
+    merged = {**DEFAULT_CONFIG, **cfg}
+    merged["sites"] = {**DEFAULT_CONFIG["sites"], **cfg.get("sites", {})}
+    return merged
+
+
+def mask(token: str) -> str:
+    return f"{token[:4]}…{token[-4:]}" if len(token) > 12 else "…"
+
+
+# ── Token expiry (JWT "exp" claim) ───────────────────────────────────────────
+
+def token_expiry(token: str) -> datetime | None:
+    """Expiry time of a JWT token, or None if the token is not a JWT with "exp".
+    Only reads the payload; the signature is not checked (the site does that)."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+        exp = payload.get("exp") if isinstance(payload, dict) else None
+        if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+            return datetime.fromtimestamp(exp, tz=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def human_span(seconds: float) -> str:
+    seconds = int(abs(seconds))
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    if d:
+        return f"{d}d {h}h"
+    if h:
+        return f"{h}h {m}m"
+    return f"{m}m" if m else f"{seconds}s"
+
+
+def expiry_text(token: str) -> str:
+    """Short text for display: 'expires in 3h 5m (07 Dec 18:40)' etc."""
+    exp = token_expiry(token)
+    if exp is None:
+        return "expiry unknown (not a JWT)"
+    left = (exp - datetime.now(timezone.utc)).total_seconds()
+    when = exp.astimezone().strftime("%d %b %H:%M")
+    return f"EXPIRED {human_span(left)} ago ({when})" if left <= 0 \
+        else f"expires in {human_span(left)} ({when})"
+
+
+def check_expiry(token: str, source: str, site: str, warn_minutes: float, ignore: bool) -> None:
+    """Stop before any request if the token has expired; warn if it expires soon."""
+    exp = token_expiry(token)
+    if exp is None:
+        return
+    left = (exp - datetime.now(timezone.utc)).total_seconds()
+    when = exp.astimezone().strftime("%d %b %H:%M")
+    if left <= 0:
+        msg = f"⛔ The {site} token from {source} expired {human_span(left)} ago ({when})."
+        if ignore:
+            print(msg + " Continuing because of --ignore-expiry.")
+            return
+        sys.exit(msg + "\n   Copy a fresh token and run again with -c "
+                       "(or add --ignore-expiry to try anyway).")
+    if left < warn_minutes * 60:
+        print(f"⚠  The {site} token expires in {human_span(left)} ({when}). "
+              f"A long run may fail partway; if it does, copy a fresh token and rerun with -c.")
+
+
+# ── Token store: macOS Keychain or config file ───────────────────────────────
+
+def keychain_available() -> bool:
+    return sys.platform == "darwin" and shutil.which("security") is not None
+
+
+def use_keychain(cfg: dict) -> bool:
+    return cfg.get("token_store", "keychain") == "keychain" and keychain_available()
+
+
+def kc_get(site: str) -> str:
+    r = subprocess.run(["security", "find-generic-password",
+                        "-s", KEYCHAIN_SERVICE, "-a", site, "-w"],
+                       capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def kc_set(site: str, token: str) -> None:
+    # Validated so the command line below can't be broken by odd characters.
+    if not (SAFE_NAME_RE.fullmatch(site) and SAFE_NAME_RE.fullmatch(KEYCHAIN_SERVICE)
+            and TOKEN_RE.fullmatch(token)):
+        sys.exit("Can't store this token in the Keychain (unexpected characters).")
+    # Sent through "security -i" on stdin, so the token never shows in a
+    # process listing (ps) the way a command-line argument would.
+    r = subprocess.run(["security", "-i"],
+                       input=f"add-generic-password -U -s {KEYCHAIN_SERVICE} -a {site} "
+                             f"-l {KEYCHAIN_SERVICE}-{site} -w {token}\n",
+                       capture_output=True, text=True)
+    if kc_get(site) != token:
+        sys.exit("Couldn't save the token to the Keychain. "
+                 "Is the login keychain locked? " + r.stderr.strip())
+
+
+def kc_delete(site: str) -> bool:
+    r = subprocess.run(["security", "delete-generic-password",
+                        "-s", KEYCHAIN_SERVICE, "-a", site], capture_output=True)
+    return r.returncode == 0
+
+
+def store_name(cfg: dict) -> str:
+    return f"Keychain (service '{KEYCHAIN_SERVICE}')" if use_keychain(cfg) else str(CONFIG_PATH)
+
+
+def stored_token(cfg: dict, site: str) -> str:
+    if use_keychain(cfg):
+        return kc_get(site)
+    return cfg["sites"].get(site, {}).get("token", "").strip()
+
+
+def save_token(site: str, token: str) -> None:
+    """Store the token for this site, re-reading the config so other edits are kept."""
+    cfg = load_config()
+    if use_keychain(cfg):
+        kc_set(site, token)
+    else:
+        cfg["sites"].setdefault(site, {}).update(token=token)
+        write_private_json(CONFIG_PATH, cfg)
+
+
+def clear_token(site: str) -> bool:
+    cfg = load_config()
+    removed = False
+    if keychain_available():
+        removed = kc_delete(site)
+    if cfg["sites"].get(site, {}).get("token"):
+        cfg["sites"][site]["token"] = ""
+        write_private_json(CONFIG_PATH, cfg)
+        removed = True
+    return removed
+
+
+def migrate_file_tokens(cfg: dict) -> None:
+    """With the Keychain on, move any token still in the config file into it."""
+    if not use_keychain(cfg):
+        return
+    moved = []
+    for site, scfg in cfg["sites"].items():
+        tok = scfg.get("token", "").strip()
+        if tok:
+            kc_set(site, tok)
+            scfg["token"] = ""
+            moved.append(site)
+    if moved:
+        write_private_json(CONFIG_PATH, cfg)
+        print(f"🔐 Moved token(s) for {', '.join(moved)} from the config file to the Keychain.")
+
+
+def show_config(cfg: dict) -> None:
+    shown = json.loads(json.dumps(cfg))
+    for site, scfg in shown["sites"].items():
+        scfg.pop("token", None)
+        tok = stored_token(cfg, site)
+        scfg["token"] = (f"{mask(tok)} in {'Keychain' if use_keychain(cfg) else 'config file'}, "
+                         f"{expiry_text(tok)}") if tok else "not set"
+    print(CONFIG_PATH)
+    print(json.dumps(shown, indent=2, ensure_ascii=False))
+
+
+# ── Auth ─────────────────────────────────────────────────────────────────────
+
+def clipboard_text():
+    commands = (["pbpaste"],
+                ["powershell.exe", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+                ["wl-paste", "--no-newline"],
+                ["xclip", "-selection", "clipboard", "-o"],
+                ["xsel", "--clipboard", "--output"])
+    for cmd in commands:
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if out.returncode == 0:
+            return out.stdout.decode("utf-8", "replace").strip()
+    sys.exit("Couldn't read the clipboard.")
+
+
+def clipboard_token():
+    text = clipboard_text()
+    token = re.sub(r"(?i)^(authorization:\s*)?(bearer\s+)?", "", text).strip("\"'")
+    # Don't send unrelated copied text to the site.
+    if not TOKEN_RE.fullmatch(token):
+        sys.exit("The clipboard doesn't hold a token. Copy the token and run this again.")
+    return token
+
+
+def get_auth(site: str, cfg: dict, use_clipboard: bool):
+    """Return (header, value, source, raw_token)."""
+    auth_mode = cfg["sites"][site].get("auth", "bearer")
+    cookie, token, source = "", "", ""
+
+    if use_clipboard:
+        token, source = clipboard_token(), "clipboard"
+    elif os.environ.get(f"TJ_TOKEN_{site.upper()}", "").strip():
+        token, source = os.environ[f"TJ_TOKEN_{site.upper()}"].strip(), f"env TJ_TOKEN_{site.upper()}"
+    elif os.environ.get("TJ_AUTH_TOKEN", "").strip():
+        token, source = os.environ["TJ_AUTH_TOKEN"].strip(), "env TJ_AUTH_TOKEN"
+    elif os.environ.get("TJ_COOKIE", "").strip():
+        cookie, source = os.environ["TJ_COOKIE"].strip(), "env TJ_COOKIE"
+    elif saved := stored_token(cfg, site):
+        token, source = saved, "Keychain" if use_keychain(cfg) else "config file"
+    else:
+        token, source = getpass.getpass(f"Auth token for {site} (hidden): ").strip(), "prompt"
+
+    token = re.sub(r"(?i)^bearer\s+", "", token)
+    if cookie:
+        auth = ("Cookie", re.sub(r"(?i)^cookie:\s*", "", cookie))
+    elif not token:
+        sys.exit("No credentials given.")
+    elif auth_mode.startswith("cookie:"):
+        auth = ("Cookie", f"{auth_mode.split(':', 1)[1]}={token}")
+    else:
+        auth = ("Authorization", "Bearer " + token)
+    if not auth[1].isascii() or not auth[1].isprintable():
+        sys.exit("The credential has line breaks or unusual characters. Copy it again.")
+    return auth[0], auth[1], source, token
+
+
+class TokenSaver:
+    """Saves a clipboard token to the config the first time the site accepts it."""
+
+    def __init__(self, site, token, enabled):
+        self.site, self.token, self.enabled = site, token, enabled
+        self.done = False
+        self.lock = threading.Lock()
+
+    def accepted(self):
+        if not self.enabled:
+            return
+        with self.lock:
+            if self.done:
+                return
+            self.done = True
+        save_token(self.site, self.token)
+        say(f"🔑 Token {mask(self.token)} saved for '{self.site}' in {store_name(load_config())} "
+            f"(later runs can skip -c)")
+
+
+# ── Keys ─────────────────────────────────────────────────────────────────────
+
+def read_csv_column(path: Path, column: str) -> str:
+    """Values of one CSV column, matched by header name ignoring case and spaces.
+    The delimiter (comma, semicolon, tab or pipe) is detected from the file."""
+    text = path.read_text(encoding="utf-8-sig")
+    try:
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
+    except csv.Error:
+        dialect = csv.excel
+    rows = csv.reader(text.splitlines(), dialect)
+    header = next(rows, None)
+    if not header:
+        sys.exit(f"{path} is empty.")
+    norm = lambda s: re.sub(r"\s+", " ", s).strip().lower()
+    matches = [i for i, h in enumerate(header) if norm(h) == norm(column)]
+    if not matches:
+        sys.exit(f"No column '{column}' in {path}. Columns: "
+                 + ", ".join(repr(h.strip()) for h in header if h.strip()))
+    i = matches[0]
+    return "\n".join(r[i] for r in rows if len(r) > i and r[i].strip())
+
+
+def read_keys(args, extra=()):
+    text = " ".join([*args.keys, *extra])
+    if args.file:
+        path = Path(args.file).expanduser()
+        if not path.exists():
+            sys.exit(f"Keys file not found: {path}")
+        if args.column:
+            text += "\n" + read_csv_column(path, args.column)
+        else:
+            content = path.read_text(encoding="utf-8-sig")
+            first = content.splitlines()[0] if content.strip() else ""
+            # A CSV whose first row has a cell with no digits (keys always have
+            # digits) has a header: ask for the column instead of sending it as keys.
+            cells = [c.strip() for c in re.split(r"[,;\t|]", first) if c.strip()]
+            if path.suffix.lower() in (".csv", ".tsv") and cells \
+                    and any(not re.search(r"\d", c) for c in cells):
+                sys.exit(f"{path.name} has a header row ({first.strip()[:80]}). "
+                         f"Pick the keys column with --column NAME.")
+            text += "\n" + content
+    elif args.column:
+        sys.exit("--column needs a CSV file: -f file.csv --column NAME")
+    keys = list(dict.fromkeys(k for k in re.split(r"[\s,;]+", text) if k))
+    bad = [k for k in keys if not KEY_RE.fullmatch(k)]
+    if bad:
+        sys.exit("These don't look like keys: " + ", ".join(bad[:10]))
+    if not keys:
+        sys.exit("No keys given. Pass them as arguments, with -f keys.txt, or use --retry-failed")
+    return keys
+
+
+# ── Summary CSV (kept across runs in the same output folder) ─────────────────
+
+SUMMARY_NAME = "_summary.csv"
+SUMMARY_FIELDS = ["key", "site", "download", "detail", "format", "format_detail", "time"]
+
+
+def read_summary(path: Path) -> dict:
+    """Rows by key. Older summaries without a site/time column still load."""
+    if not path.exists():
+        return {}
+    with open(path, newline="", encoding="utf-8") as fh:
+        return {r["key"]: r for r in csv.DictReader(fh) if r.get("key")}
+
+
+def write_summary(path: Path, rows: dict) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=SUMMARY_FIELDS, extrasaction="ignore", restval="")
+        w.writeheader()
+        w.writerows(rows.values())
+    os.replace(tmp, path)
+
+
+def is_failed(row: dict) -> bool:
+    return row.get("download") in ("failed", "not run") or row.get("format") == "failed"
+
+
+# ── Download ─────────────────────────────────────────────────────────────────
+
+def body_preview(path: Path, limit: int = 120) -> str:
+    """First characters of a response body, on one line, for error messages."""
+    with open(path, "rb") as fh:
+        text = fh.read(limit * 2).decode("utf-8", "replace")
+    text = " ".join(text.split())
+    return repr(text[:limit] + ("…" if len(text) > limit else ""))
+
+
+def fetch(key, args, auth, saver):
+    url = f"{args.base_url.rstrip('/')}/jsp/probe/downloadAll/{key}/false"
+    req = urllib.request.Request(url, headers={"User-Agent": "bulk-log-download/1.0"})
+    req.add_unredirected_header(*auth)
+    part = args.out / f"{key}.part"
+    try:
+        with opener.open(req, timeout=args.timeout) as resp:
+            disposition = resp.headers.get("Content-Disposition", "")
+            ctype = resp.headers.get_content_type()
+            if ctype == "text/html" and not disposition:
+                raise AuthError("got a web page, not a file (probably the login page)")
+            size = 0
+            with open(part, "wb") as fh:
+                while True:
+                    chunk = resp.read(1 << 16)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    size += len(chunk)
+            expected = resp.headers.get("Content-Length")
+            if expected and size != int(expected):
+                raise OSError("download was cut off")
+            if not size:
+                raise ValueError("empty response (no logs for this key?)")
+            # "Download All" always returns a zip. Anything else (a JSON or
+            # text error sent with HTTP 200) is a failure, so it shows up in
+            # the summary and in --retry-failed instead of passing as "ok".
+            if not zipfile.is_zipfile(part):
+                raise ValueError(f"server sent {ctype}, not a zip: {body_preview(part)}")
+            saver.accepted()  # only a real zip proves the token works
+        target = args.out / f"{key}.zip"
+        os.replace(part, target)
+        return target, size
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def run_key(key, args, auth, saver):
+    """Return (key, status, detail, path_or_None)."""
+    if stop.is_set():
+        return key, "not run", "stopped after an auth failure", None
+    # Keys retried after a failed format are downloaded again: the zip may be bad.
+    if not args.overwrite and key not in args.reformat:
+        done = args.out / f"{key}.zip"
+        if zipfile.is_zipfile(done):
+            return key, "skipped", f"already have {done.name}", done
+    error = ""
+    for attempt in range(args.retries + 1):
+        if stop.is_set():
+            return key, "not run", "stopped after an auth failure", None
+        try:
+            path, size = fetch(key, args, auth, saver)
+            return key, "ok", f"{path.name} ({size:,} bytes)", path
+        except AuthError as e:
+            stop.set()
+            return key, "failed", str(e), None
+        except urllib.error.HTTPError as e:
+            error = f"HTTP {e.code}"
+            if e.code in (401, 403):
+                stop.set()
+                return key, "failed", error + " (token rejected or expired)", None
+            if e.code != 429 and e.code < 500:
+                return key, "failed", error, None
+        except ValueError as e:
+            return key, "failed", str(e), None
+        except (OSError, http.client.HTTPException) as e:
+            error = str(e) or type(e).__name__
+        if attempt < args.retries:
+            time.sleep(2 ** attempt)
+    return key, "failed", error, None
+
+
+# ── Format ───────────────────────────────────────────────────────────────────
+
+def format_zip(key, path: Path, args):
+    """Run log_bucket_sorter.py on one zip. Return (status, detail)."""
+    out_dir = args.out / f"{key} - Formatted Logs"
+    if out_dir.exists() and not args.overwrite and key not in args.reformat:
+        return "skipped", f"already have '{out_dir.name}'"
+    if path.suffix.lower() != ".zip":
+        return "skipped", f"{path.name} is not a zip"
+    r = subprocess.run([sys.executable, str(SORTER), str(path), "--output-dir", str(out_dir)],
+                       cwd=args.out, capture_output=True, text=True)
+    if r.returncode != 0:
+        tail = (r.stdout + r.stderr).strip().splitlines()[-1:] or ["unknown error"]
+        return "failed", tail[0].strip()
+    m = re.search(r"Scanned (\d+) \.txt files", r.stdout)
+    return "ok", f"'{out_dir.name}' ({m.group(1) if m else '?'} logs)"
+
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+def main():
+    ap = argparse.ArgumentParser(prog="tjlogs dl", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("keys", nargs="*")
+    ap.add_argument("-f", "--file", help="file with keys: plain list, or a CSV with --column")
+    ap.add_argument("--column", metavar="NAME",
+                    help="with -f: read keys from this CSV column (header name, any case)")
+    ap.add_argument("--site", help="site name from the config (default: config default_site)")
+    ap.add_argument("--qa", action="store_const", const="qa", dest="site",
+                    help="shortcut for --site qa")
+    ap.add_argument("-c", "--clipboard", action="store_true",
+                    help="use the token you last copied, and save it to the config file")
+    ap.add_argument("--no-save-token", action="store_true",
+                    help="with -c: don't save the token to the config file")
+    ap.add_argument("-o", "--out", type=Path, help="output folder (default: config out_dir)")
+    ap.add_argument("-w", "--workers", type=int, help="parallel downloads (default: config workers)")
+    ap.add_argument("--retries", type=int, default=2)
+    ap.add_argument("--timeout", type=int, default=120)
+    ap.add_argument("--overwrite", action="store_true",
+                    help="download and format again even if already saved")
+    ap.add_argument("--no-format", action="store_true", help="download only, don't format")
+    ap.add_argument("--retry-failed", nargs="?", const="", metavar="CSV",
+                    help="retry the keys that failed (download or format) in a summary CSV "
+                         f"(default: <output>/{SUMMARY_NAME})")
+    ap.add_argument("--set-token", action="store_true",
+                    help="save the copied token for the site (Keychain or config file) and exit")
+    ap.add_argument("--clear-token", action="store_true",
+                    help="delete the stored token for the site and exit")
+    ap.add_argument("--ignore-expiry", action="store_true",
+                    help="try the download even if the token looks expired")
+    ap.add_argument("--show-config", action="store_true",
+                    help="print the config with tokens masked and exit")
+    args = ap.parse_args()
+
+    cfg = load_config()
+    migrate_file_tokens(cfg)
+    if args.show_config:
+        show_config(cfg)
+        return
+
+    default_out = Path(cfg.get("out_dir", "./logs")).expanduser()
+    args.reformat = set()
+    retry_keys = []
+    if args.retry_failed is not None:
+        csv_path = Path(args.retry_failed).expanduser() if args.retry_failed else None
+        if csv_path and args.out is None:
+            args.out = csv_path.parent
+        csv_path = csv_path or (args.out or default_out).expanduser() / SUMMARY_NAME
+        if not csv_path.exists():
+            sys.exit(f"No summary found at {csv_path}. Pass the CSV path or the -o folder used before.")
+        failed = [r for r in read_summary(csv_path).values() if is_failed(r)]
+        if args.site is None:
+            sites = sorted({r["site"] for r in failed if r.get("site")})
+            if len(sites) > 1:
+                sys.exit(f"Failed keys come from more than one site ({', '.join(sites)}). "
+                         f"Retry one site at a time with --site NAME or --qa.")
+            if sites:
+                args.site = sites[0]
+        want = args.site or cfg.get("default_site", "tripjack")
+        failed = [r for r in failed if not r.get("site") or r["site"] == want]
+        if not failed:
+            print(f"Nothing to retry: no failed keys for '{want}' in {csv_path}")
+            return
+        retry_keys = [r["key"] for r in failed]
+        args.reformat = {r["key"] for r in failed if r.get("format") == "failed"}
+        print(f"🔁 Retrying {len(retry_keys)} failed key(s) from {csv_path}: "
+              + ", ".join(retry_keys[:10]) + (" …" if len(retry_keys) > 10 else ""))
+
+    site = args.site or cfg.get("default_site", "tripjack")
+    if site not in cfg["sites"]:
+        sys.exit(f"Unknown site '{site}'. Known: {', '.join(cfg['sites'])}")
+    site_cfg = cfg["sites"][site]
+
+    warn_minutes = float(cfg.get("expiry_warn_minutes", 15))
+
+    if args.set_token:
+        token = clipboard_token()
+        check_expiry(token, "clipboard", site, warn_minutes, args.ignore_expiry)
+        save_token(site, token)
+        print(f"🔑 Token {mask(token)} saved for '{site}' in {store_name(cfg)}, {expiry_text(token)}")
+        return
+    if args.clear_token:
+        print(f"🗑  Token for '{site}' deleted." if clear_token(site)
+              else f"No stored token for '{site}'.")
+        return
+
+    args.base_url = site_cfg["base_url"]
+    args.out = (args.out or default_out).expanduser()
+    args.workers = args.workers or int(cfg.get("workers", 3))
+    do_format = cfg.get("format", True) and not args.no_format
+
+    keys = read_keys(args, retry_keys)
+    header, value, source, token = get_auth(site, cfg, args.clipboard)
+    if token:
+        check_expiry(token, source, site, warn_minutes, args.ignore_expiry)
+    saver = TokenSaver(site, token,
+                       enabled=source == "clipboard" and not args.no_save_token
+                       and token != stored_token(cfg, site))
+    args.out.mkdir(parents=True, exist_ok=True)
+    print(f"Site: {site} ({args.base_url})   token: {mask(token) if token else 'cookie'} "
+          f"from {source}" + (f", {expiry_text(token)}" if token else "") +
+          f"\nOutput: {args.out.resolve()}\n")
+
+    results = {}
+    fmt_futures = {}
+
+    with ThreadPoolExecutor(max_workers=2) as fmt_pool:
+
+        def handle(key):
+            key, status, detail, path = run_key(key, args, (header, value), saver)
+            results[key] = [key, status, detail, "", ""]
+            say(f"⬇  [{len(results)}/{len(keys)}] {key}: {status} - {detail}")
+            if do_format and path is not None:
+                fmt_futures[key] = fmt_pool.submit(format_zip, key, path, args)
+
+        # The first key goes alone, so a bad token costs one request instead of several.
+        handle(keys[0])
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+            list(pool.map(handle, keys[1:]))
+
+        for key, fut in fmt_futures.items():
+            fstatus, fdetail = fut.result()
+            results[key][3:] = [fstatus, fdetail]
+            say(f"🗂  {key}: format {fstatus} - {fdetail}")
+
+    rows = [results[k] for k in keys]
+
+    # Merge into the folder's summary: this run's keys are updated, older keys kept.
+    summary_path = args.out / SUMMARY_NAME
+    summary = read_summary(summary_path)
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for key, status, detail, fstatus, fdetail in rows:
+        summary.pop(key, None)  # move to the end, in this run's order
+        summary[key] = {"key": key, "site": site, "download": status, "detail": detail,
+                        "format": fstatus, "format_detail": fdetail, "time": now}
+    write_summary(summary_path, summary)
+
+    missing = [r[0] for r in rows if r[1] in ("failed", "not run")]
+    fmt_failed = [r[0] for r in rows if r[3] == "failed"]
+    print(f"\n{len(keys) - len(missing)} of {len(keys)} keys saved in {args.out.resolve()}")
+    if fmt_failed:
+        print("Format failed: " + ", ".join(fmt_failed))
+    if missing:
+        print("Missing: " + ", ".join(missing))
+    if missing or fmt_failed:
+        out_hint = "" if args.out.resolve() == default_out.resolve() else f" -o '{args.out}'"
+        print(f"Retry only these:  tjlogs dl --retry-failed{out_hint}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
