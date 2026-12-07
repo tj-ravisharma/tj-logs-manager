@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#38BDF8"/><stop offset="1" stop-color="#2563EB"/>
+    </linearGradient>
+    <filter id="sh" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000" flood-opacity="0.25"/>
+    </filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)" filter="url(#sh)"/>
+  <!-- zipper on the left -->
+  <rect x="250" y="250" width="120" height="524" rx="30" fill="#fff"/>
+  <g fill="#2563EB">
+    <rect x="280" y="290" width="30" height="30" rx="6"/><rect x="310" y="340" width="30" height="30" rx="6"/>
+    <rect x="280" y="390" width="30" height="30" rx="6"/><rect x="310" y="440" width="30" height="30" rx="6"/>
+    <rect x="280" y="490" width="30" height="30" rx="6"/>
+  </g>
+  <rect x="275" y="560" width="70" height="100" rx="16" fill="#1E3A8A"/>
+  <!-- branches into three sorted streams -->
+  <g fill="none" stroke="#fff" stroke-width="40" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M370 512 H470 C540 512 540 330 610 330 H770"/>
+    <path d="M370 512 H770"/>
+    <path d="M370 512 H470 C540 512 540 694 610 694 H770"/>
+  </g>
+  <g>
+    <circle cx="770" cy="330" r="40" fill="#FDE047"/>
+    <circle cx="770" cy="512" r="40" fill="#86EFAC"/>
+    <circle cx="770" cy="694" r="40" fill="#F9A8D4"/>
+  </g>
+</svg>

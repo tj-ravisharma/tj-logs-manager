@@ -14,3 +14,4 @@ app/
 old/
 runs.json
 *.lock
+notify-queue/

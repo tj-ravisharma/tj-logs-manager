@@ -294,6 +294,11 @@ def check_watcher(r: Report):
     else:
         r.add(WARN, "Watcher is OFF: browser downloads are not formatted", "tjlogs watch on")
 
+    if os.path.isdir(w.notifier_app()):
+        r.add(OK, "Notifications: Log Sorter.app (icon); test with: tjlogs watch notify")
+    else:
+        r.add(INFO, "Notifications: plain style, without the Log Sorter icon",
+              f"{reinstall_hint()} builds Log Sorter.app")
     r.start("Watched folders")
     for folder in folders:
         if not os.path.isdir(folder):

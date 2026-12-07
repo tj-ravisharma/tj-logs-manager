@@ -31,6 +31,7 @@ Files:
   --add-folder DIR      watch DIR too (its existing zips are left alone)
   --remove-folder DIR   stop watching DIR
   --write-plist         write the launchd agent for the watched folders
+  --test-notify         show a test notification
 """
 
 from __future__ import annotations
@@ -76,6 +77,7 @@ LABEL         = "com.user.logbucketsorter"
 PLIST_PATH    = os.environ.get("TJLOGS_PLIST",
                                os.path.join(HOME, "Library", "LaunchAgents", LABEL + ".plist"))
 APP_DIR       = os.path.dirname(os.path.abspath(__file__))
+NOTIFIER_NAME = "Log Sorter.app"
 # Folders that may need Full Disk Access for the watcher's Python.
 PROTECTED_DIRS = ("Desktop", "Documents", os.path.join("Library", "Mobile Documents"))
 
@@ -87,7 +89,27 @@ def log(msg: str) -> None:
         f.write(line + "\n")
 
 
+def notifier_app() -> str:
+    return os.path.join(APP_DIR, NOTIFIER_NAME)
+
+
 def notify(title: str, msg: str) -> None:
+    """Show a macOS notification. Sent through "Log Sorter.app" (built by the
+    installer) so it shows the Log Sorter icon; plain osascript otherwise."""
+    app = notifier_app()
+    if os.path.isdir(app):
+        try:
+            queue = os.path.join(STATE_DIR, "notify-queue")
+            os.makedirs(queue, exist_ok=True)
+            name = f"{time.time_ns()}-{os.getpid()}"
+            tmp = os.path.join(queue, name + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(" ".join(title.split()) + "\n" + " ".join(msg.split()) + "\n")
+            os.replace(tmp, os.path.join(queue, name + ".txt"))
+            if subprocess.run(["open", "-g", "-j", app], capture_output=True).returncode == 0:
+                return
+        except OSError:
+            pass
     script = f'display notification {json.dumps(msg)} with title {json.dumps(title)}'
     subprocess.run(["osascript", "-e", script], capture_output=True)
 
@@ -506,6 +528,11 @@ def main() -> None:
         print(f"Max sorter tries per zip: {conf['max_failures']}")
         print("Watched folders:")
         list_folders()
+        return
+    if "--test-notify" in sys.argv:
+        notify("Log Sorter", "Test notification: this is how formatted zips are announced")
+        print("Sent a test notification" + (" through Log Sorter.app" if os.path.isdir(notifier_app())
+                                             else " (Log Sorter.app not installed: plain style)"))
         return
     if "--list-folders" in sys.argv:
         list_folders()

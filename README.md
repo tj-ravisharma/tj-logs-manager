@@ -63,6 +63,7 @@ the watcher's state, and leaves the watcher OFF if you turned it off.
 | `tjlogs config` | Show settings, where each token is and when it expires |
 | `tjlogs watch on\|off\|status\|log\|urls` | Control and inspect the watcher |
 | `tjlogs watch folders` / `add DIR` / `remove DIR` | Folders the watcher watches |
+| `tjlogs watch notify` | Show a test notification |
 | `tjlogs doctor` | Check the whole setup and print a fix for each problem |
 | `tjlogs update` | Reinstall from this repo |
 | `tjlogs --version` | Installed version |
@@ -179,6 +180,21 @@ token like a password and clear it (`tjlogs token clear`) when you are done.
 - **State cleanup:** `processed.json` forgets zips that were deleted. Their
   download IDs are kept for 90 days, so a copy of a deleted zip is still
   recognised.
+
+## Notifications
+
+The watcher's notifications come from **Log Sorter.app** in the install folder,
+so they show the Log Sorter logo (`assets/logo.png`). The installer builds it
+from `src/notifier.applescript` with `src/build-notifier.sh`: a background
+app with no Dock icon, signed ad hoc on this Mac.
+
+- "Log Sorter" gets its own entry in System Settings > Notifications, where
+  you can pick banners or alerts, or turn them off.
+- macOS may ask once whether Log Sorter may send notifications.
+- To change the logo, replace `assets/logo.png` (square, 1024 px) and run
+  `make install`. `assets/logo.svg` is the editable source; other designs are
+  in `assets/logo-variants/`.
+- If the app is missing, notifications fall back to the plain style.
 
 ## Safety
 

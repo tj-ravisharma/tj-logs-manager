@@ -11,6 +11,7 @@
 #   tjlogs config                                           show config (tokens masked)
 #   tjlogs watch on|off|status|log|urls                     Downloads watcher
 #   tjlogs watch folders | add DIR | remove DIR             folders the watcher watches
+#   tjlogs watch notify                                     show a test notification
 #   tjlogs doctor [--offline]                               check setup, print fixes
 #   tjlogs update                                           reinstall from the source repo
 #   tjlogs --version                                        installed version
@@ -50,6 +51,8 @@ watch_cmd() {
       fi ;;
     urls)
       exec "$PY" "$APP/watch_downloads.py" --show-config ;;
+    notify)
+      exec "$PY" "$APP/watch_downloads.py" --test-notify ;;
     folders)
       echo "Watched folders (top level only, not subfolders):"
       exec "$PY" "$APP/watch_downloads.py" --list-folders ;;
@@ -67,7 +70,7 @@ watch_cmd() {
     log)
       tail -n 30 -f "$APP/watcher.log" ;;
     *)
-      echo "usage: tjlogs watch on | off | status | log | urls | folders | add DIR | remove DIR"; exit 1 ;;
+      echo "usage: tjlogs watch on | off | status | log | urls | folders | add DIR | remove DIR | notify"; exit 1 ;;
   esac
 }
 
@@ -106,6 +109,6 @@ case "$1" in
   -v|--version|version)
     echo "tjlogs $(cat "$APP/VERSION" 2>/dev/null || echo unknown)" ;;
   *)
-    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
     [ -z "$1" ] || [ "$1" = "-h" ] || [ "$1" = "--help" ] || exit 1 ;;
 esac

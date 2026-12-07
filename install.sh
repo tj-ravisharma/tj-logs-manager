@@ -53,6 +53,14 @@ if [ -f "$ROOT/VERSION" ]; then cp "$ROOT/VERSION" "$APP/VERSION"; else echo "un
 if [ -d "$ROOT/.git" ]; then echo "$ROOT" > "$APP/SOURCE"; else rm -f "$APP/SOURCE"; fi
 echo "✔ Scripts installed in $APP  (version $(cat "$APP/VERSION"))"
 
+# Notifier app: shows the watcher's notifications with the Log Sorter icon.
+if [ -f "$ROOT/assets/logo.png" ] && bash "$SRC/build-notifier.sh" "$ROOT/assets/logo.png" "$APP" 2>/dev/null; then
+  echo "✔ Notifications: $APP/Log Sorter.app (test with: tjlogs watch notify)"
+else
+  rm -rf "$APP/Log Sorter.app"
+  echo "• Notifications: plain style (couldn't build Log Sorter.app)"
+fi
+
 # ── 2. Python ────────────────────────────────────────────────────────────────
 if ! PY="$("$APP/run-python" --which)"; then
   echo "   Install Python, then run this again."

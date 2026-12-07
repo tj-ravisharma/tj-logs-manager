@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#14B8A6"/><stop offset="1" stop-color="#0E7490"/>
+    </linearGradient>
+    <filter id="sh" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000" flood-opacity="0.25"/>
+    </filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)" filter="url(#sh)"/>
+  <!-- messy lines going in -->
+  <g stroke="#fff" stroke-width="34" stroke-linecap="round" opacity="0.85">
+    <line x1="300" y1="250" x2="430" y2="250"/>
+    <line x1="470" y1="250" x2="560" y2="250"/>
+    <line x1="600" y1="250" x2="720" y2="250"/>
+    <line x1="340" y1="315" x2="520" y2="315"/>
+    <line x1="560" y1="315" x2="680" y2="315"/>
+  </g>
+  <!-- funnel -->
+  <path d="M260 380 H764 L572 600 V740 Q572 760 552 760 H472 Q452 760 452 740 V600 Z" fill="#fff"/>
+  <!-- neat sorted output -->
+  <g stroke-linecap="round" stroke-width="30">
+    <line x1="600" y1="700" x2="760" y2="700" stroke="#FDE68A"/>
+    <line x1="600" y1="760" x2="720" y2="760" stroke="#FBCFE8"/>
+    <line x1="600" y1="820" x2="680" y2="820" stroke="#BFDBFE"/>
+  </g>
+</svg>

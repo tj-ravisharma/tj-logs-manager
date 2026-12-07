@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1E293B"/><stop offset="1" stop-color="#0B1220"/>
+    </linearGradient>
+    <filter id="sh" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000" flood-opacity="0.3"/>
+    </filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)" filter="url(#sh)"/>
+  <!-- three folders (buckets), stacked -->
+  <g>
+    <path d="M250 300 H420 L460 340 H774 Q794 340 794 360 V460 Q794 480 774 480 H250 Q230 480 230 460 V320 Q230 300 250 300 Z" fill="#F59E0B"/>
+    <path d="M250 440 H420 L460 480 H774 Q794 480 794 500 V600 Q794 620 774 620 H250 Q230 620 230 600 V460 Q230 440 250 440 Z" fill="#22C55E"/>
+    <path d="M250 580 H420 L460 620 H774 Q794 620 794 640 V740 Q794 760 774 760 H250 Q230 760 230 740 V600 Q230 580 250 580 Z" fill="#3B82F6"/>
+  </g>
+  <g stroke="#fff" stroke-width="22" stroke-linecap="round" opacity="0.9">
+    <line x1="300" y1="410" x2="520" y2="410"/>
+    <line x1="300" y1="550" x2="600" y2="550"/>
+    <line x1="300" y1="690" x2="460" y2="690"/>
+  </g>
+</svg>

@@ -6,6 +6,8 @@ import json
 import os
 import plistlib
 import stat
+import subprocess
+import sys
 import shutil
 import tempfile
 import unittest
@@ -296,6 +298,67 @@ class WatchedFoldersTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertTrue(os.path.isdir(os.path.join(self.b, "TJS3 - Formatted Logs")))
         self.assertFalse(os.path.exists(os.path.join(self.a, "TJS3 - Formatted Logs")))
+
+
+class NotifyTest(unittest.TestCase):
+    """Notifications go through Log Sorter.app when it is installed."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved = (w.APP_DIR, w.STATE_DIR, w.subprocess.run)
+        w.APP_DIR = w.STATE_DIR = self.tmp.name
+        self.calls, self.open_code = [], 0
+
+        class R:
+            def __init__(self, code):
+                self.returncode = code
+
+        def fake_run(cmd, **kw):
+            self.calls.append(cmd)
+            return R(self.open_code if cmd[0] == "open" else 0)
+        w.subprocess.run = fake_run
+
+    def tearDown(self):
+        w.APP_DIR, w.STATE_DIR, w.subprocess.run = self.saved
+        self.tmp.cleanup()
+
+    def queued(self):
+        q = os.path.join(self.tmp.name, "notify-queue")
+        return [open(os.path.join(q, n)).read() for n in sorted(os.listdir(q))]
+
+    def test_without_app_uses_osascript(self):
+        w.notify("Log Sorter", "Formatted: TJS1")
+        self.assertEqual(self.calls[0][0], "osascript")
+
+    def test_with_app_queues_message_and_opens_app(self):
+        os.makedirs(w.notifier_app())
+        w.notify("Log Sorter", "Formatted:\nTJS1")
+        self.assertEqual(self.calls, [["open", "-g", "-j", w.notifier_app()]])
+        self.assertEqual(self.queued(), ["Log Sorter\nFormatted: TJS1\n"])
+
+    def test_falls_back_when_app_wont_open(self):
+        os.makedirs(w.notifier_app())
+        self.open_code = 1
+        w.notify("Log Sorter", "x")
+        self.assertEqual([c[0] for c in self.calls], ["open", "osascript"])
+
+
+@unittest.skipUnless(sys.platform == "darwin", "builds a macOS app")
+class NotifierBuildTest(unittest.TestCase):
+    def test_build_has_icon_id_and_valid_signature(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as out:
+            r = subprocess.run(["bash", os.path.join(root, "src", "build-notifier.sh"),
+                                os.path.join(root, "assets", "logo.png"), out],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            app = os.path.join(out, "Log Sorter.app")
+            with open(os.path.join(app, "Contents", "Info.plist"), "rb") as f:
+                info = plistlib.load(f)
+            self.assertEqual(info["CFBundleIdentifier"], "com.user.logbucketsorter.notifier")
+            self.assertTrue(info["LSUIElement"])
+            self.assertTrue(os.path.getsize(os.path.join(app, "Contents", "Resources", "applet.icns")) > 10000)
+            self.assertEqual(subprocess.run(["codesign", "-v", app]).returncode, 0)
 
 
 if __name__ == "__main__":
