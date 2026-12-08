@@ -130,6 +130,20 @@ class SorterTest(unittest.TestCase):
         run_sorter("TJS1.zip", cwd=self.d)
         self.assertTrue(any(":" in f for _, _, fs in os.walk(self.out) for f in fs))
 
+    def test_js_node_logs_in_old_and_new_naming(self):
+        with zipfile.ZipFile(os.path.join(self.d, "J.zip"), "w") as zf:
+            zf.writestr("Review-Air_France-357-Request-Air_France-357:NA:2026-12-01_15:09:52.102.txt", "{}")
+            zf.writestr("Review-Sabre - NDC-1820-Request:NA:2026-12-05_20:48:20.757.txt", "{}")
+            zf.writestr("SeatMap-Gulf Air NDC-2018-Response:NA:2026-12-05_20:48:25.280.txt", "{}")
+            # Not supplier calls: stay unknown.
+            zf.writestr("AirSalesERP-Request:NA:2026-08-21_17:24:21.859.txt", "{}")
+            zf.writestr("Jusbiz-Fetch-VCC-REQUEST:NA:2026-12-02_02:38:55.607.txt", "{}")
+        r = run_sorter("J.zip", cwd=self.d)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        out = os.path.join(self.d, "J - Formatted Logs")
+        self.assertEqual(len(os.listdir(os.path.join(out, "JS Node Logs"))), 3)
+        self.assertEqual(len(os.listdir(os.path.join(out, "_Unknown Logs"))), 2)
+
     def test_zip_output_leaves_out_marker(self):
         self.assertEqual(run_sorter("TJS1.zip", "--zip-output", cwd=self.d).returncode, 0)
         with zipfile.ZipFile(self.out + ".zip") as zf:

@@ -99,7 +99,10 @@ JAVA_BACKEND_PREFIXES = (
 # Does NOT match:
 #   AirSalesERP-Request:NA:...          (no second hyphen after "Request")
 #   2_SessionCreate-ITX-1898Request:... (no hyphen on both sides of "Request")
-JS_NODE_RE = re.compile(r"-(?:Request|Response)-", re.IGNORECASE)
+# JS Node supplier calls, in both naming styles:
+#   older:  "Review-Air_France-357-Request-Air_France-357:NA:<time>"
+#   newer:  "Review-Sabre - NDC-1820-Request:NA:<time>"  (supplier id, then ":")
+JS_NODE_RE = re.compile(r"-(?:Request|Response)-|-\d+-(?:Request|Response):", re.IGNORECASE)
 
 # Timestamp regex in filenames:  …:2026-03-19_11:20:11.344.txt
 TIMESTAMP_RE = re.compile(
@@ -283,7 +286,8 @@ def classify(full_entry: str, content: bytes) -> str:
                        (checked BEFORE JS Node so supplier-named files
                         aren't mis-classified by the JS Node regex)
     3. JS Node       — identifier contains  -Request-  or  -Response-
-                       (hyphen on both sides) → future-proof catch-all
+                       (hyphen on both sides), or the newer
+                       -<supplier id>-Request:  /  -<supplier id>-Response:
     4. unknown
     """
     ident = ident_from_entry(full_entry)
