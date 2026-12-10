@@ -2,6 +2,7 @@
 # tjlogs - download, format and watch probe logs
 #
 #   tjlogs dl KEY... [-f keys.txt] [--qa] [-c] [-o DIR]   bulk download + format
+#   tjlogs dl KEY... --delete-zip                           delete each zip once formatted
 #   tjlogs dl -f sheet.csv --column "Booking Key"           keys from a CSV column (any case)
 #   tjlogs dl --retry-failed [--run N]                      redo failed keys (any folder)
 #   tjlogs runs                                             recent runs and their folders
@@ -116,6 +117,6 @@ case "$1" in
   -v|--version|version)
     echo "tjlogs $(cat "$APP/VERSION" 2>/dev/null || echo unknown)" ;;
   *)
-    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
     [ -z "$1" ] || [ "$1" = "-h" ] || [ "$1" = "--help" ] || exit 1 ;;
 esac

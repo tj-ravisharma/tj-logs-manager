@@ -134,6 +134,37 @@ class DownloaderTest(unittest.TestCase):
         self.assertIn("doesn't hold a token", str(code))
         self.assertEqual(self.server.hits, [])
 
+    # ── --delete-zip ──────────────────────────────────────────────────────────
+
+    def test_delete_zip_removes_zip_after_format_and_skips_on_rerun(self):
+        code, out = self.run_main("-c", "K1", "K2", "--delete-zip", clip=GOOD)
+        self.assertEqual(code, 0, out)
+        for k in ("K1", "K2"):
+            self.assertFalse((self.out / f"{k}.zip").exists())
+            self.assertTrue((self.out / f"{k} - Formatted Logs" / "Java Backend Logs").is_dir())
+        self.assertIn("K1.zip deleted", self.summary()["K1"]["format_detail"])
+        code, out = self.run_main("K1", "--delete-zip")
+        self.assertEqual((code, self.server.hits), (0, []), out)
+        self.assertEqual(self.summary()["K1"]["download"], "skipped")
+
+    def test_delete_zip_keeps_zip_when_format_fails(self):
+        failing = self.d / "failing_sorter.py"
+        failing.write_text("import sys; print('boom'); sys.exit(1)\n")
+        saved, t.SORTER = t.SORTER, failing
+        self.addCleanup(setattr, t, "SORTER", saved)
+        code, out = self.run_main("-c", "K1", "--delete-zip", clip=GOOD)
+        self.assertEqual(self.summary()["K1"]["format"], "failed", out)
+        self.assertTrue((self.out / "K1.zip").exists())
+
+    def test_without_delete_zip_zips_are_kept(self):
+        code, out = self.run_main("-c", "K1", clip=GOOD)
+        self.assertTrue((self.out / "K1.zip").exists())
+
+    def test_delete_zip_needs_formatting(self):
+        code, _ = self.run_main("-c", "K1", "--delete-zip", "--no-format", clip=GOOD)
+        self.assertIn("needs formatting on", str(code))
+        self.assertEqual(self.server.hits, [])
+
     # ── qa login (username + password) ─────────────────────────────────────────
 
     def use_login(self, password=None):

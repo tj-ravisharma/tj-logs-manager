@@ -56,6 +56,7 @@ the watcher's state, and leaves the watcher OFF if you turned it off.
 | `tjlogs dl -c KEY...` | Use the token you copied; it is saved once the site accepts it |
 | `tjlogs dl -f keys.txt` | Keys from a file |
 | `tjlogs dl -f sheet.csv --column "booking key"` | Keys from one CSV column (any case) |
+| `tjlogs dl --delete-zip KEY...` | Delete each zip once it is formatted (kept if formatting fails) |
 | `tjlogs dl --retry-failed` | Redo the keys that failed, from any folder (see below) |
 | `tjlogs runs` | Recent runs: folder, site, ok/failed counts |
 | `tjlogs fmt FILE.zip` | Format one zip or folder |
@@ -73,6 +74,8 @@ the watcher's state, and leaves the watcher OFF if you turned it off.
 Run `tjlogs dl -h` for every download option. Downloads go to `./logs` unless
 you pass `-o DIR`. Keys already downloaded or formatted are skipped
 (`--overwrite` redoes them).
+With `--delete-zip` only the `KEY - Formatted Logs` folders stay; a key whose
+folder exists is not downloaded again.
 
 - **Same key on both sites:** if a folder already has a key from one site, the
   other site's files are saved as `KEY (qa).zip` / `KEY (qa) - Formatted Logs`.

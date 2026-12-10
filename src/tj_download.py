@@ -812,6 +812,10 @@ def run_key(key, args, auth, saver):
         done = args.out / f"{stem(args, key)}.zip"
         if zipfile.is_zipfile(done):
             return key, "skipped", f"already have {done.name}", done
+        # With --delete-zip the zip is gone once formatted: the folder is the proof.
+        formatted = args.out / f"{stem(args, key)} - Formatted Logs"
+        if getattr(args, "delete_zip", False) and formatted.is_dir():
+            return key, "skipped", f"already have '{formatted.name}'", None
     error = ""
     for attempt in range(args.retries + 1):
         wait = 2 ** attempt
@@ -848,6 +852,17 @@ def run_key(key, args, auth, saver):
 # ── Format ───────────────────────────────────────────────────────────────────
 
 def format_zip(key, path: Path, args):
+    """Format one zip; with --delete-zip, delete it once formatted. Return (status, detail)."""
+    status, detail = format_one(key, path, args)
+    if getattr(args, "delete_zip", False) and status in ("ok", "skipped") \
+            and (args.out / f"{stem(args, key)} - Formatted Logs").is_dir():
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+            detail += f", {path.name} deleted"
+    return status, detail
+
+
+def format_one(key, path: Path, args):
     """Run log_bucket_sorter.py on one zip. Return (status, detail)."""
     out_dir = args.out / f"{stem(args, key)} - Formatted Logs"
     if out_dir.exists() and not args.overwrite and key not in args.reformat:
@@ -905,6 +920,9 @@ def main():
     ap.add_argument("--overwrite", action="store_true",
                     help="download and format again even if already saved")
     ap.add_argument("--no-format", action="store_true", help="download only, don't format")
+    ap.add_argument("--delete-zip", action="store_true",
+                    help="delete each downloaded zip once it is formatted (kept if formatting "
+                         "fails); keys whose formatted folder exists are not downloaded again")
     ap.add_argument("--safe-names", action="store_true",
                     help='replace : * ? " < > | in formatted file names with "-" so they work '
                          "on Windows (default: config safe_names)")
@@ -1031,6 +1049,8 @@ def main():
     args.out = (args.out or default_out).expanduser().resolve()
     args.workers = args.workers or int(cfg.get("workers", 3))
     do_format = cfg.get("format", True) and not args.no_format
+    if args.delete_zip and not do_format:
+        sys.exit("--delete-zip needs formatting on: the zip is deleted only after it is formatted.")
     args.safe_names = args.safe_names or bool(cfg.get("safe_names", False))
 
     keys = read_keys(args, retry_keys)
