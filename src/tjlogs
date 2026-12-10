@@ -8,6 +8,9 @@
 #   tjlogs fmt FILE.zip [--verbose]                         format one zip or folder
 #   tjlogs token [qa|tripjack]                              save copied token (Keychain)
 #   tjlogs token clear [qa|tripjack]                        delete stored token
+#   tjlogs login [qa]                                       save qa username + password:
+#                                                           new tokens fetched by themselves
+#   tjlogs login clear [qa]                                 delete the saved password
 #   tjlogs config                                           show config (tokens masked)
 #   tjlogs watch on|off|status|log|urls                     Downloads watcher
 #   tjlogs watch folders | add DIR | remove DIR             folders the watcher watches
@@ -84,6 +87,10 @@ case "$1" in
     if [ "$1" = "clear" ]; then action="--clear-token"; shift; fi
     if [ -n "$1" ]; then exec "$PY" "$APP/tj_download.py" "$action" --site "$1"
     else exec "$PY" "$APP/tj_download.py" "$action"; fi ;;
+  login)
+    shift; action="--setup-login"
+    if [ "$1" = "clear" ]; then action="--clear-login"; shift; fi
+    exec "$PY" "$APP/tj_download.py" "$action" --site "${1:-qa}" ;;
   config)
     exec "$PY" "$APP/tj_download.py" --show-config ;;
   runs)
@@ -109,6 +116,6 @@ case "$1" in
   -v|--version|version)
     echo "tjlogs $(cat "$APP/VERSION" 2>/dev/null || echo unknown)" ;;
   *)
-    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
     [ -z "$1" ] || [ "$1" = "-h" ] || [ "$1" = "--help" ] || exit 1 ;;
 esac

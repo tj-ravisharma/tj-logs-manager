@@ -42,7 +42,8 @@ class DownloaderTest(unittest.TestCase):
         for k, v in self.patches.items():
             setattr(t, k, v)
         self.env = {k: os.environ.pop(k) for k in
-                    ("TJ_TOKEN_TRIPJACK", "TJ_TOKEN_QA", "TJ_AUTH_TOKEN", "TJ_COOKIE") if k in os.environ}
+                    ("TJ_TOKEN_TRIPJACK", "TJ_TOKEN_QA", "TJ_AUTH_TOKEN", "TJ_COOKIE",
+                     "TJ_PASSWORD_QA", "TJ_PASSWORD_TRIPJACK") if k in os.environ}
         self.clip = ""
         self.saved_clip = t.clipboard_text
         t.clipboard_text = lambda: self.clip
@@ -52,6 +53,7 @@ class DownloaderTest(unittest.TestCase):
         if ON_MAC:
             for site in ("tripjack", "qa"):
                 t.kc_delete(site)
+                t.kc_delete(t.login_account(site))
         t.clipboard_text = self.saved_clip
         for k, v in self.saved.items():
             setattr(t, k, v)
@@ -63,6 +65,8 @@ class DownloaderTest(unittest.TestCase):
         cfg = {**t.DEFAULT_CONFIG, "out_dir": str(self.out), **extra}
         cfg["sites"] = {s: {"base_url": self.server.url, "auth": "bearer", "token": ""}
                         for s in ("tripjack", "qa")}
+        cfg["sites"]["qa"]["login"] = {"path": "/xms/v1/backend", "username": extra.pop("qa_user", "")}
+        cfg.pop("qa_user", None)
         t.write_private_json(t.CONFIG_PATH, cfg)
 
     def run_main(self, *argv, clip=""):
@@ -127,6 +131,95 @@ class DownloaderTest(unittest.TestCase):
         code, _ = self.run_main("-c", "K1", clip="hello world")
         self.assertIn("doesn't hold a token", str(code))
         self.assertEqual(self.server.hits, [])
+
+    # ── qa login (username + password) ─────────────────────────────────────────
+
+    def use_login(self, password=None):
+        self.write_config(qa_user=self.server.login_user)
+        os.environ["TJ_PASSWORD_QA"] = password or self.server.login_password
+        self.addCleanup(os.environ.pop, "TJ_PASSWORD_QA", None)
+
+    def test_qa_logs_in_when_no_token_is_stored(self):
+        self.use_login()
+        code, out = self.run_main("--qa", "K1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.server.logins), 1)
+        login = self.server.logins[0]
+        self.assertEqual(login["path"], "/xms/v1/backend")
+        self.assertEqual(login["body"], {"username": self.server.login_user,
+                                         "password": self.server.login_password, "apiName": "login"})
+        self.assertEqual(login["channelType"], "DESKTOP")
+        self.assertIn("from login", out)
+        self.assertNotIn(self.server.login_password, out)
+        self.assertEqual(self.stored("qa"), GOOD)
+        self.assertEqual(self.stored("tripjack"), "")
+
+    def test_qa_reuses_a_fresh_token_and_logs_in_again_when_it_expires(self):
+        self.use_login()
+        fresh, old = jwt(3600), jwt(-60)
+        self.server.good_token = self.server.login_token = fresh
+        t.save_token("qa", fresh)
+        code, out = self.run_main("--qa", "K1")
+        self.assertEqual((code, self.server.logins), (0, []), out)
+        t.save_token("qa", old)
+        code, out = self.run_main("--qa", "K2")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.server.logins), 1)
+        self.assertEqual(self.stored("qa"), fresh)
+
+    def test_force_login_and_clipboard_skip_or_force_the_login(self):
+        self.use_login()
+        t.save_token("qa", GOOD)
+        code, out = self.run_main("--qa", "--login", "K1")
+        self.assertEqual((code, len(self.server.logins)), (0, 1), out)
+        code, out = self.run_main("--qa", "-c", "K2", clip=GOOD)
+        self.assertEqual((code, len(self.server.logins)), (0, 1), out)
+
+    def test_wrong_password_stops_before_any_download(self):
+        self.use_login(password="wrong")
+        code, out = self.run_main("--qa", "K1")
+        self.assertIn("Login to qa as user@example.com failed", str(code))
+        self.assertIn("Invalid username or password", str(code))
+        self.assertNotIn("wrong", str(code) + out)
+        self.assertEqual(self.server.hits, [])
+
+    def test_tripjack_never_logs_in(self):
+        self.use_login()
+        os.environ["TJ_PASSWORD_TRIPJACK"] = "x"
+        self.addCleanup(os.environ.pop, "TJ_PASSWORD_TRIPJACK", None)
+        code, out = self.run_main("-c", "K1", clip=GOOD)
+        self.assertEqual((code, self.server.logins), (0, []), out)
+        self.assertIsNone(t.login_credentials(t.load_config(), "tripjack"))
+
+    def test_old_config_gets_qa_login_settings(self):
+        raw = json.loads(t.CONFIG_PATH.read_text())
+        raw["sites"]["qa"].pop("login")
+        t.write_private_json(t.CONFIG_PATH, raw)
+        self.assertEqual(t.load_config()["sites"]["qa"]["login"]["path"], "/xms/v1/backend")
+        self.assertNotIn("login", t.load_config()["sites"]["tripjack"])
+
+    @unittest.skipUnless(ON_MAC, "macOS Keychain")
+    def test_setup_login_saves_password_in_keychain_only_after_it_works(self):
+        import builtins, getpass
+        answers = {"input": self.server.login_user, "pw": "wrong"}
+        saved_input, saved_getpass = builtins.input, getpass.getpass
+        builtins.input = lambda *_: answers["input"]
+        getpass.getpass = lambda *_: answers["pw"]
+        self.addCleanup(setattr, builtins, "input", saved_input)
+        self.addCleanup(setattr, getpass, "getpass", saved_getpass)
+        code, _ = self.run_main("--qa", "--setup-login")
+        self.assertIn("nothing saved", str(code))
+        self.assertEqual(t.stored_password("qa"), "")
+        answers["pw"] = self.server.login_password
+        code, out = self.run_main("--qa", "--setup-login")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(t.stored_password("qa"), self.server.login_password)
+        self.assertEqual(t.load_config()["sites"]["qa"]["login"]["username"], self.server.login_user)
+        self.assertEqual(self.stored("qa"), GOOD)
+        self.assertNotIn(self.server.login_password, t.CONFIG_PATH.read_text())
+        code, out = self.run_main("--qa", "--clear-login")
+        self.assertIn("deleted", out)
+        self.assertEqual(t.stored_password("qa"), "")
 
     @unittest.skipUnless(ON_MAC, "macOS Keychain")
     def test_keychain_store_and_migration_from_file(self):

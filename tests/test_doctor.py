@@ -50,7 +50,8 @@ class DoctorTest(unittest.TestCase):
         t.CONFIG_PATH = Path(w.CONFIG_PATH)
         t.KEYCHAIN_SERVICE = f"tjlogs-test-{uuid.uuid4().hex[:8]}"
         self.env = {k: os.environ.pop(k) for k in
-                    ("TJ_TOKEN_TRIPJACK", "TJ_TOKEN_QA", "TJ_AUTH_TOKEN", "TJ_COOKIE") if k in os.environ}
+                    ("TJ_TOKEN_TRIPJACK", "TJ_TOKEN_QA", "TJ_AUTH_TOKEN", "TJ_COOKIE",
+                     "TJ_PASSWORD_QA") if k in os.environ}
         self.loaded = (True, 0)
         d.launchd_info = lambda: self.loaded
         d.which_tjlogs = lambda: os.path.join(self.app, "tjlogs")
@@ -139,6 +140,19 @@ class DoctorTest(unittest.TestCase):
         self.assertTrue(any("EXPIRED" in x for x in self.levels(r, d.WARN)), out)
         self.assertNotIn(token, out)
         self.assertNotIn(token.split(".")[1], out)
+
+    def test_qa_login_is_reported_and_password_never_printed(self):
+        cfg = t.load_config()
+        cfg["sites"]["qa"]["login"]["username"] = "user@example.com"
+        t.write_private_json(t.CONFIG_PATH, cfg)
+        r, out = self.check()
+        self.assertTrue(any("no saved password" in x for x in self.levels(r, d.WARN)), out)
+        os.environ["TJ_PASSWORD_QA"] = "s3cret-pass"
+        self.addCleanup(os.environ.pop, "TJ_PASSWORD_QA", None)
+        r, out = self.check()
+        self.assertTrue(any("saved login for user@example.com" in x
+                            for x in self.levels(r, d.OK)), out)
+        self.assertNotIn("s3cret-pass", out)
 
     def test_watcher_off_and_failed_last_run(self):
         self.loaded = (False, None)

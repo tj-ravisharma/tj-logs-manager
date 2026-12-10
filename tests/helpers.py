@@ -51,11 +51,35 @@ class FakeProbeServer:
         self.routes: dict = {}
         self.queue: dict = {}
         self.hits: list = []
+        # Login endpoint (POST /xms/v1/backend): accepts this username/password
+        # and answers with login_token, like the real login API.
+        self.login_user, self.login_password = "user@example.com", "p@ss w0rd:\"'"
+        self.login_token = good_token
+        self.logins: list = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *a):
                 pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                outer.logins.append({"path": self.path, "body": body,
+                                     "channelType": self.headers.get("channelType")})
+                if (body.get("apiName") == "login" and body.get("username") == outer.login_user
+                        and body.get("password") == outer.login_password):
+                    status, data = 200, {"payload": {"user": {"id": 1},
+                                                     "accessToken": outer.login_token},
+                                         "status": {"success": True}}
+                else:
+                    status, data = 400, {"status": {"success": False, "httpStatus": 400},
+                                         "errors": [{"message": "Invalid username or password"}]}
+                raw = json.dumps(data).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
 
             def do_GET(self):
                 key = self.path.split("/")[4]

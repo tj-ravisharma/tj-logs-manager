@@ -222,6 +222,14 @@ def check_tokens(r: Report, cfg: dict):
             continue
         token = os.environ[env].strip() if env else t.stored_token(cfg, site)
         source = f"env {env}" if env else store
+        creds = None if env else t.login_credentials(cfg, site)
+        if creds:
+            r.add(OK, f"{site}: saved login for {creds[0]}; a new token is fetched when needed"
+                  + (f" (stored token {t.expiry_text(token)})" if token else ""))
+            continue
+        if t.login_settings(cfg, site).get("username") and not env:
+            r.add(WARN, f"{site}: login username set but no saved password",
+                  f"tjlogs login {site}")
         if not token:
             r.add(INFO, f"{site}: no stored token; you'll be asked for one (or use -c)",
                   f"copy a token, then: tjlogs token {site}")
@@ -233,8 +241,11 @@ def check_tokens(r: Report, cfg: dict):
             r.add(INFO, text)
             continue
         left = (exp - datetime.now(timezone.utc)).total_seconds()
+        fix = ("tjlogs login (then new tokens come by themselves), or copy a fresh token: "
+               f"tjlogs token {site}") if t.login_settings(cfg, site) else \
+            f"copy a fresh token, then: tjlogs token {site}"
         if left <= 0:
-            r.add(WARN, text, f"copy a fresh token, then: tjlogs token {site}")
+            r.add(WARN, text, fix)
         elif left < warn_minutes * 60:
             r.add(WARN, text, "a long run may fail partway; copy a fresh token soon")
         else:
