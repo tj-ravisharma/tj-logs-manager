@@ -13,8 +13,8 @@ Token, first match wins:
                           so later runs need no -c.
   2. environment          TJ_TOKEN_TRIPJACK / TJ_TOKEN_QA, else TJ_AUTH_TOKEN
                           (or TJ_COOKIE: a full Cookie header copied from the browser)
-  3. auto-login          qa only, when sites.qa.login in config.json has a
-                          username and password: a new token is fetched when the
+  3. auto-login          qa only, when credentials.json (next to config.json) has
+                          a qa username and password: a new token is fetched when the
                           stored one is missing or expires within
                           "expiry_warn_minutes" (--login forces a new one)
   4. stored token         macOS Keychain (service "tjlogs", account = site) when
@@ -81,8 +81,9 @@ DEFAULT_CONFIG = {
     "sites": {
         "tripjack": {"base_url": "https://tripjack.com", "auth": "bearer", "token": ""},
         "qa": {"base_url": "https://qa.technogramsolutions.com", "auth": "bearer", "token": "",
-               # Username/password login, qa only. Fill in here or with: tjlogs login
-               "login": {"path": "/xms/v1/backend", "username": "", "password": ""}},
+               # Username/password login, qa only. The username and password go in
+               # credentials.json (fill it in, or run: tjlogs login).
+               "login": {"path": "/xms/v1/backend"}},
     },
 }
 # Headers the web app sends with its login call.
@@ -94,6 +95,7 @@ KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
 TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{20,}")
 # Only these sites may log in with a username and password.
 LOGIN_SITES = ("qa",)
+CREDENTIALS_TEMPLATE = {"qa": {"username": "", "password": ""}}
 stop = threading.Event()
 print_lock = threading.Lock()
 
@@ -210,7 +212,58 @@ def load_config() -> dict:
         if default_login and isinstance(scfg.get("login"), dict):
             scfg["login"] = {**default_login, **scfg["login"]}
     merged["watcher"] = {**DEFAULT_CONFIG["watcher"], **(cfg.get("watcher") or {})}
+    move_credentials_out_of_config(cfg, merged)
     return merged
+
+
+# ── Credentials file (qa username + password) ────────────────────────────────
+
+def credentials_path() -> Path:
+    """credentials.json next to config.json (TJLOGS_CREDENTIALS overrides).
+    Kept apart from the config so it can be left out of git and shared setups."""
+    env = os.environ.get("TJLOGS_CREDENTIALS", "")
+    return Path(env).expanduser() if env else CONFIG_PATH.parent / "credentials.json"
+
+
+def load_credentials() -> dict:
+    path = credentials_path()
+    if not path.exists():
+        write_private_json(path, CREDENTIALS_TEMPLATE)
+    if stat.S_IMODE(path.stat().st_mode) & 0o077:
+        os.chmod(path, 0o600)
+        print(f"⚠  {path} was readable by others; changed it to owner-only (600).")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        sys.exit(f"Credentials file is not valid JSON ({path}): {e}")
+    return data if isinstance(data, dict) else {}
+
+
+def set_credentials(site: str, **values) -> None:
+    """Update one site's entry in credentials.json, keeping the rest."""
+    data = load_credentials()
+    data[site] = {**CREDENTIALS_TEMPLATE.get(site, {}), **(data.get(site) or {}), **values}
+    write_private_json(credentials_path(), data)
+
+
+def move_credentials_out_of_config(raw: dict, merged: dict) -> None:
+    """Older versions kept the qa username/password in config.json: move them."""
+    moved = False
+    for site in LOGIN_SITES:
+        lc = ((raw.get("sites") or {}).get(site) or {}).get("login")
+        if not isinstance(lc, dict) or not ({"username", "password"} & lc.keys()):
+            continue
+        values = {k: lc[k] for k in ("username", "password") if lc.get(k)}
+        if values:
+            have = load_credentials().get(site) or {}
+            set_credentials(site, **{k: v for k, v in values.items() if not have.get(k)})
+        for k in ("username", "password"):
+            lc.pop(k, None)
+            merged["sites"][site].get("login", {}).pop(k, None)
+        moved = bool(values) or moved
+        write_private_json(CONFIG_PATH, raw)
+    if moved:
+        print(f"🔐 Moved the qa username/password from config.json to {credentials_path()}.")
 
 
 def mask(token: str) -> str:
@@ -368,8 +421,12 @@ def show_config(cfg: dict) -> None:
     shown = json.loads(json.dumps(cfg))
     for site, scfg in shown["sites"].items():
         scfg.pop("token", None)
-        if (scfg.get("login") or {}).get("password"):
-            scfg["login"]["password"] = "(set, hidden)"
+        if login_settings(cfg, site):
+            entry = load_credentials().get(site) or {}
+            scfg["login"]["credentials"] = (
+                f"{credentials_path()}: username "
+                + (str(entry.get("username")) if entry.get("username") else "not set")
+                + ", password " + ("set (hidden)" if entry.get("password") else "not set"))
         tok = stored_token(cfg, site)
         scfg["token"] = (f"{mask(tok)} in {'Keychain' if use_keychain(cfg) else 'config file'}, "
                          f"{expiry_text(tok)}") if tok else "not set"
@@ -387,12 +444,17 @@ def login_settings(cfg: dict, site: str) -> dict:
 
 def login_credentials(cfg: dict, site: str):
     """(username, password) if this site can log in by itself, else None.
-    Read from sites.<site>.login in config.json; env TJ_PASSWORD_<SITE> overrides
-    the password."""
-    lc = login_settings(cfg, site)
-    user = str(lc.get("username", "")).strip()
-    pw = os.environ.get(f"TJ_PASSWORD_{site.upper()}", "") or str(lc.get("password", ""))
+    Read from credentials.json; env TJ_PASSWORD_<SITE> overrides the password."""
+    if not login_settings(cfg, site):
+        return None
+    entry = load_credentials().get(site) or {}
+    user = str(entry.get("username", "")).strip()
+    pw = os.environ.get(f"TJ_PASSWORD_{site.upper()}", "") or str(entry.get("password", ""))
     return (user, pw) if user and pw else None
+
+
+def login_username(site: str) -> str:
+    return str((load_credentials().get(site) or {}).get("username", "")).strip()
 
 
 def login(base_url: str, path: str, username: str, password: str, timeout: int = 30) -> str:
@@ -440,7 +502,7 @@ def auto_login(cfg: dict, site: str, username: str, password: str) -> str:
         token = login(cfg["sites"][site]["base_url"], lc.get("path", ""), username, password)
     except LoginError as e:
         sys.exit(f"⛔ Login to {site} as {username} failed: {e}\n"
-                 f"   If the password changed, fix sites.{site}.login in {CONFIG_PATH}\n"
+                 f"   If the password changed, fix {credentials_path()}\n"
                  f"   or run: tjlogs login")
     save_token(site, token)
     return token
@@ -456,7 +518,7 @@ def setup_login(cfg: dict, site: str) -> None:
     lc = login_settings(cfg, site)
     if site not in LOGIN_SITES:
         sys.exit(f"Username/password login is only for: {', '.join(LOGIN_SITES)}.")
-    known = lc.get("username", "")
+    known = login_username(site)
     user = input(f"Username for {site}" + (f" [{known}]" if known else "") + ": ").strip() or known
     if not user:
         sys.exit("No username given.")
@@ -467,25 +529,17 @@ def setup_login(cfg: dict, site: str) -> None:
         token = login(cfg["sites"][site]["base_url"], lc.get("path", ""), user, password)
     except LoginError as e:
         sys.exit(f"⛔ Login failed, nothing saved: {e}")
-    set_login(site, username=user, password=password)
+    set_credentials(site, username=user, password=password)
     save_token(site, token)
-    print(f"🔑 Logged in to {site} as {user}. Username and password saved in {CONFIG_PATH} "
-          f"(owner-only); new tokens are fetched by themselves. Token {expiry_text(token)}.")
-
-
-def set_login(site: str, **values) -> None:
-    """Update sites.<site>.login in config.json, keeping everything else."""
-    raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    entry = raw.setdefault("sites", {}).setdefault(site, {})
-    entry["login"] = {**DEFAULT_CONFIG["sites"].get(site, {}).get("login", {}),
-                      **(entry.get("login") or {}), **values}
-    write_private_json(CONFIG_PATH, raw)
+    print(f"🔑 Logged in to {site} as {user}. Username and password saved in "
+          f"{credentials_path()} (owner-only); new tokens are fetched by themselves. "
+          f"Token {expiry_text(token)}.")
 
 
 def clear_login(site: str) -> bool:
-    had = bool(login_settings(load_config(), site).get("password"))
+    had = bool((load_credentials().get(site) or {}).get("password"))
     if had:
-        set_login(site, password="")
+        set_credentials(site, password="")
     return had
 
 
@@ -940,10 +994,10 @@ def main():
     ap.add_argument("--login", action="store_true", dest="force_login",
                     help="get a new token with the saved username and password first")
     ap.add_argument("--setup-login", action="store_true",
-                    help="qa: ask for username and password, check them, save them in the "
-                         "config file, and exit")
+                    help="qa: ask for username and password, check them, save them in "
+                         "credentials.json, and exit")
     ap.add_argument("--clear-login", action="store_true",
-                    help="remove the site's password from the config file and exit")
+                    help="remove the site's password from credentials.json and exit")
     ap.add_argument("--ignore-expiry", action="store_true",
                     help="try the download even if the token looks expired")
     ap.add_argument("--init-config", action="store_true",
@@ -1036,7 +1090,7 @@ def main():
         setup_login(cfg, site)
         return
     if args.clear_login:
-        print(f"🗑  Password for '{site}' removed from {CONFIG_PATH}." if clear_login(site)
+        print(f"🗑  Password for '{site}' removed from {credentials_path()}." if clear_login(site)
               else f"No saved password for '{site}'.")
         return
     if args.clear_token:

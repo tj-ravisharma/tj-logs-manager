@@ -1,5 +1,7 @@
 # Never commit secrets, state or logs
 config.json
+# qa username/password: never commit
+credentials.json
 *.log
 processed.json
 python_path

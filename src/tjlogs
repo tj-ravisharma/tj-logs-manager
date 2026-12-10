@@ -10,7 +10,7 @@
 #   tjlogs token [qa|tripjack]                              save copied token (Keychain)
 #   tjlogs token clear [qa|tripjack]                        delete stored token
 #   tjlogs login                                            check + save qa username, password
-#                                                           (config.json): new tokens by themselves
+#                                                           (credentials.json): new tokens by themselves
 #   tjlogs login clear                                      remove the qa password
 #   tjlogs config                                           show config (tokens masked)
 #   tjlogs watch on|off|status|log|urls                     Downloads watcher

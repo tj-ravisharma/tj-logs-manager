@@ -64,11 +64,9 @@ class DownloaderTest(unittest.TestCase):
         cfg = {**t.DEFAULT_CONFIG, "out_dir": str(self.out), **extra}
         cfg["sites"] = {s: {"base_url": self.server.url, "auth": "bearer", "token": ""}
                         for s in ("tripjack", "qa")}
-        cfg["sites"]["qa"]["login"] = {"path": "/xms/v1/backend",
-                                       "username": extra.pop("qa_user", ""),
-                                       "password": extra.pop("qa_password", "")}
-        cfg.pop("qa_user", None)
-        cfg.pop("qa_password", None)
+        cfg["sites"]["qa"]["login"] = {"path": "/xms/v1/backend"}
+        user, password = cfg.pop("qa_user", ""), cfg.pop("qa_password", "")
+        t.write_private_json(t.credentials_path(), {"qa": {"username": user, "password": password}})
         t.write_private_json(t.CONFIG_PATH, cfg)
 
     def run_main(self, *argv, clip=""):
@@ -220,6 +218,9 @@ class DownloaderTest(unittest.TestCase):
         cfg = t.load_config()
         cfg["sites"]["tripjack"]["login"] = dict(cfg["sites"]["qa"]["login"])
         t.write_private_json(t.CONFIG_PATH, cfg)
+        creds = t.load_credentials()
+        creds["tripjack"] = dict(creds["qa"])
+        t.write_private_json(t.credentials_path(), creds)
         code, out = self.run_main("-c", "K1", clip=GOOD)
         self.assertEqual((code, self.server.logins), (0, []), out)
         self.assertIsNone(t.login_credentials(t.load_config(), "tripjack"))
@@ -233,8 +234,27 @@ class DownloaderTest(unittest.TestCase):
         code, out = self.run_main("--qa", "K1")
         self.assertEqual(code, 0, out)
         code, out = self.run_main("--show-config")
-        self.assertIn('"password": "(set, hidden)"', out)
+        self.assertIn("password set (hidden)", out)
         self.assertNotIn("wrong-in-file", out)
+
+    def test_credentials_in_old_config_move_to_credentials_file(self):
+        t.credentials_path().unlink()
+        raw = json.loads(t.CONFIG_PATH.read_text())
+        raw["sites"]["qa"]["login"].update(username=self.server.login_user,
+                                           password=self.server.login_password)
+        t.write_private_json(t.CONFIG_PATH, raw)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cfg = t.load_config()
+        self.assertNotIn("password", t.CONFIG_PATH.read_text())
+        self.assertNotIn("username", json.loads(t.CONFIG_PATH.read_text())["sites"]["qa"]["login"])
+        self.assertEqual(t.login_credentials(cfg, "qa"),
+                         (self.server.login_user, self.server.login_password))
+        code, out = self.run_main("--qa", "K1")
+        self.assertEqual((code, len(self.server.logins)), (0, 1), out)
+
+    def test_credentials_file_is_ignored_by_git(self):
+        root = Path(__file__).resolve().parent.parent
+        self.assertIn("credentials.json", (root / ".gitignore").read_text().split())
 
     def test_old_config_gets_qa_login_settings(self):
         raw = json.loads(t.CONFIG_PATH.read_text())
@@ -243,7 +263,7 @@ class DownloaderTest(unittest.TestCase):
         self.assertEqual(t.load_config()["sites"]["qa"]["login"]["path"], "/xms/v1/backend")
         self.assertNotIn("login", t.load_config()["sites"]["tripjack"])
 
-    def test_setup_login_saves_to_config_only_after_it_works(self):
+    def test_setup_login_saves_to_credentials_file_only_after_it_works(self):
         import builtins, getpass
         answers = {"input": self.server.login_user, "pw": "wrong"}
         saved_input, saved_getpass = builtins.input, getpass.getpass
@@ -259,12 +279,13 @@ class DownloaderTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(t.login_credentials(t.load_config(), "qa"),
                          (self.server.login_user, self.server.login_password))
-        self.assertEqual(stat.S_IMODE(t.CONFIG_PATH.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(t.credentials_path().stat().st_mode), 0o600)
+        self.assertNotIn(self.server.login_password, t.CONFIG_PATH.read_text())
         self.assertEqual(self.stored("qa"), GOOD)
         code, out = self.run_main("--qa", "--clear-login")
         self.assertIn("removed", out)
         self.assertIsNone(t.login_credentials(t.load_config(), "qa"))
-        self.assertEqual(t.load_config()["sites"]["qa"]["login"]["username"], self.server.login_user)
+        self.assertEqual(t.login_username("qa"), self.server.login_user)
 
     @unittest.skipUnless(ON_MAC, "macOS Keychain")
     def test_keychain_store_and_migration_from_file(self):

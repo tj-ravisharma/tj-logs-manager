@@ -31,7 +31,7 @@ WAS_ON=0; launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 && WAS_ON=1
 if [ "$APP" != "$OLD_APP" ] && [ -d "$OLD_APP" ]; then
   [ -z "$SKIP_LAUNCHD" ] && launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
   mkdir -p "$APP"
-  for f in config.json processed.json runs.json watcher.log watcher.log.1 watcher.log.2 \
+  for f in config.json credentials.json processed.json runs.json watcher.log watcher.log.1 watcher.log.2 \
            launchd.out.log launchd.err.log; do
     if [ -f "$OLD_APP/$f" ] && [ ! -f "$APP/$f" ]; then cp -p "$OLD_APP/$f" "$APP/$f"; fi
   done
@@ -91,6 +91,7 @@ echo "✔ Commands: $BIN/tjlogs, $BIN/logwatch"
 # ── 4. Config: add missing settings, keep everything already there ──────────
 "$APP/run-python" "$APP/tj_download.py" --init-config >/dev/null
 echo "✔ Config: $APP/config.json (your settings and tokens kept)"
+echo "✔ qa login: $APP/credentials.json (kept; ignored by git)"
 
 # ── 5. launchd agent: runs the watcher through run-python ────────────────────
 # Built from the watched folders in config.json (tjlogs watch add|remove DIR).

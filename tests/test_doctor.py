@@ -142,9 +142,8 @@ class DoctorTest(unittest.TestCase):
         self.assertNotIn(token.split(".")[1], out)
 
     def test_qa_login_is_reported_and_password_never_printed(self):
-        cfg = t.load_config()
-        cfg["sites"]["qa"]["login"]["username"] = "user@example.com"
-        t.write_private_json(t.CONFIG_PATH, cfg)
+        t.write_private_json(t.credentials_path(), {"qa": {"username": "user@example.com",
+                                                           "password": ""}})
         r, out = self.check()
         self.assertTrue(any("no password" in x for x in self.levels(r, d.WARN)), out)
         os.environ["TJ_PASSWORD_QA"] = "s3cret-pass"
