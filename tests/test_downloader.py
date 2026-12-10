@@ -53,7 +53,6 @@ class DownloaderTest(unittest.TestCase):
         if ON_MAC:
             for site in ("tripjack", "qa"):
                 t.kc_delete(site)
-                t.kc_delete(t.login_account(site))
         t.clipboard_text = self.saved_clip
         for k, v in self.saved.items():
             setattr(t, k, v)
@@ -65,8 +64,11 @@ class DownloaderTest(unittest.TestCase):
         cfg = {**t.DEFAULT_CONFIG, "out_dir": str(self.out), **extra}
         cfg["sites"] = {s: {"base_url": self.server.url, "auth": "bearer", "token": ""}
                         for s in ("tripjack", "qa")}
-        cfg["sites"]["qa"]["login"] = {"path": "/xms/v1/backend", "username": extra.pop("qa_user", "")}
+        cfg["sites"]["qa"]["login"] = {"path": "/xms/v1/backend",
+                                       "username": extra.pop("qa_user", ""),
+                                       "password": extra.pop("qa_password", "")}
         cfg.pop("qa_user", None)
+        cfg.pop("qa_password", None)
         t.write_private_json(t.CONFIG_PATH, cfg)
 
     def run_main(self, *argv, clip=""):
@@ -135,9 +137,8 @@ class DownloaderTest(unittest.TestCase):
     # ── qa login (username + password) ─────────────────────────────────────────
 
     def use_login(self, password=None):
-        self.write_config(qa_user=self.server.login_user)
-        os.environ["TJ_PASSWORD_QA"] = password or self.server.login_password
-        self.addCleanup(os.environ.pop, "TJ_PASSWORD_QA", None)
+        self.write_config(qa_user=self.server.login_user,
+                          qa_password=password or self.server.login_password)
 
     def test_qa_logs_in_when_no_token_is_stored(self):
         self.use_login()
@@ -183,13 +184,26 @@ class DownloaderTest(unittest.TestCase):
         self.assertNotIn("wrong", str(code) + out)
         self.assertEqual(self.server.hits, [])
 
-    def test_tripjack_never_logs_in(self):
+    def test_tripjack_never_logs_in_even_with_a_login_entry(self):
         self.use_login()
-        os.environ["TJ_PASSWORD_TRIPJACK"] = "x"
-        self.addCleanup(os.environ.pop, "TJ_PASSWORD_TRIPJACK", None)
+        cfg = t.load_config()
+        cfg["sites"]["tripjack"]["login"] = dict(cfg["sites"]["qa"]["login"])
+        t.write_private_json(t.CONFIG_PATH, cfg)
         code, out = self.run_main("-c", "K1", clip=GOOD)
         self.assertEqual((code, self.server.logins), (0, []), out)
         self.assertIsNone(t.login_credentials(t.load_config(), "tripjack"))
+        code, _ = self.run_main("--setup-login")
+        self.assertIn("only for: qa", str(code))
+
+    def test_env_password_overrides_config_and_show_config_hides_it(self):
+        self.use_login(password="wrong-in-file")
+        os.environ["TJ_PASSWORD_QA"] = self.server.login_password
+        self.addCleanup(os.environ.pop, "TJ_PASSWORD_QA", None)
+        code, out = self.run_main("--qa", "K1")
+        self.assertEqual(code, 0, out)
+        code, out = self.run_main("--show-config")
+        self.assertIn('"password": "(set, hidden)"', out)
+        self.assertNotIn("wrong-in-file", out)
 
     def test_old_config_gets_qa_login_settings(self):
         raw = json.loads(t.CONFIG_PATH.read_text())
@@ -198,8 +212,7 @@ class DownloaderTest(unittest.TestCase):
         self.assertEqual(t.load_config()["sites"]["qa"]["login"]["path"], "/xms/v1/backend")
         self.assertNotIn("login", t.load_config()["sites"]["tripjack"])
 
-    @unittest.skipUnless(ON_MAC, "macOS Keychain")
-    def test_setup_login_saves_password_in_keychain_only_after_it_works(self):
+    def test_setup_login_saves_to_config_only_after_it_works(self):
         import builtins, getpass
         answers = {"input": self.server.login_user, "pw": "wrong"}
         saved_input, saved_getpass = builtins.input, getpass.getpass
@@ -209,17 +222,18 @@ class DownloaderTest(unittest.TestCase):
         self.addCleanup(setattr, getpass, "getpass", saved_getpass)
         code, _ = self.run_main("--qa", "--setup-login")
         self.assertIn("nothing saved", str(code))
-        self.assertEqual(t.stored_password("qa"), "")
+        self.assertIsNone(t.login_credentials(t.load_config(), "qa"))
         answers["pw"] = self.server.login_password
         code, out = self.run_main("--qa", "--setup-login")
         self.assertEqual(code, 0, out)
-        self.assertEqual(t.stored_password("qa"), self.server.login_password)
-        self.assertEqual(t.load_config()["sites"]["qa"]["login"]["username"], self.server.login_user)
+        self.assertEqual(t.login_credentials(t.load_config(), "qa"),
+                         (self.server.login_user, self.server.login_password))
+        self.assertEqual(stat.S_IMODE(t.CONFIG_PATH.stat().st_mode), 0o600)
         self.assertEqual(self.stored("qa"), GOOD)
-        self.assertNotIn(self.server.login_password, t.CONFIG_PATH.read_text())
         code, out = self.run_main("--qa", "--clear-login")
-        self.assertIn("deleted", out)
-        self.assertEqual(t.stored_password("qa"), "")
+        self.assertIn("removed", out)
+        self.assertIsNone(t.login_credentials(t.load_config(), "qa"))
+        self.assertEqual(t.load_config()["sites"]["qa"]["login"]["username"], self.server.login_user)
 
     @unittest.skipUnless(ON_MAC, "macOS Keychain")
     def test_keychain_store_and_migration_from_file(self):

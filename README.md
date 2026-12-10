@@ -60,7 +60,7 @@ the watcher's state, and leaves the watcher OFF if you turned it off.
 | `tjlogs runs` | Recent runs: folder, site, ok/failed counts |
 | `tjlogs fmt FILE.zip` | Format one zip or folder |
 | `tjlogs token qa` / `tjlogs token clear qa` | Save the copied token / delete it |
-| `tjlogs login` / `tjlogs login clear` | qa: save your username and password, so new tokens are fetched by themselves / delete the password |
+| `tjlogs login` / `tjlogs login clear` | qa: check and save your username and password in `config.json`, so new tokens are fetched by themselves / remove the password |
 | `tjlogs dl --qa --login KEY...` | Get a new qa token first, even if the stored one is still valid |
 | `tjlogs config` | Show settings, where each token is and when it expires |
 | `tjlogs watch on\|off\|status\|log\|urls` | Control and inspect the watcher |
@@ -113,30 +113,46 @@ The first match wins:
 1. `-c`: the token you copied.
 2. An environment variable: `TJ_TOKEN_TRIPJACK` / `TJ_TOKEN_QA`, else
    `TJ_AUTH_TOKEN`, or `TJ_COOKIE` for a full Cookie header.
-3. qa only, after `tjlogs login`: a new token from the login API, when the
-   stored one is missing or expires within `expiry_warn_minutes`.
+3. qa only, when `sites.qa.login` in `config.json` has a username and
+   password: a new token from the login API, when the stored one is missing
+   or expires within `expiry_warn_minutes`.
 4. The stored token: macOS Keychain, service `tjlogs`, account = site name.
    With `"token_store": "file"` it is kept in `config.json` instead (mode 600).
 5. A hidden prompt.
 
 ### qa: log in with username and password
 
-```bash
-tjlogs login
+The qa credentials live in `config.json` in the install folder (owner-only,
+mode 600). Fill them in by hand:
+
+```json
+"qa": {
+  "base_url": "https://qa.technogramsolutions.com",
+  "auth": "bearer",
+  "login": {"path": "/xms/v1/backend", "username": "you@example.com", "password": "..."}
+}
 ```
 
-This asks for your qa username and password (hidden), logs in once to check
-them, and only then saves them: the username in `config.json`
-(`sites.qa.login.username`), the password in the Keychain (service `tjlogs`,
-account `qa-login`). After that `tjlogs dl --qa KEY` fetches a new token by
-itself whenever the stored one has expired, the same way the web app's login
-page does (`POST /xms/v1/backend`, `"apiName": "login"`).
+or run `tjlogs login`, which asks for both (the password hidden), logs in once
+to check them, and saves them only if that works.
 
-- Wrong or changed password: the run stops before any download. Run
-  `tjlogs login` again.
+After that `tjlogs dl --qa KEY` fetches a new token by itself whenever the
+stored one has expired, the same way the web app's login page does
+(`POST /xms/v1/backend`, `"apiName": "login"`).
+
+- Only qa logs in this way. A `login` entry under any other site is ignored;
+  tripjack keeps using copied tokens.
+- Wrong or changed password: the run stops before any download. Fix
+  `config.json` or run `tjlogs login` again.
 - `-c` still wins: a copied token is used and no login is made.
-- Outside macOS, set `TJ_PASSWORD_QA` and `sites.qa.login.username` instead.
-- tripjack is unchanged: it has no login entry and keeps using copied tokens.
+- `TJ_PASSWORD_QA` overrides the password in the file.
+- `tjlogs config` shows the password as `(set, hidden)`. `tjlogs login clear`
+  removes it from the file and keeps the username.
+- The password is plain text in `config.json`: anyone who can read your files
+  as you can read it. Don't share or commit your `config.json`. The installer
+  zip never includes it.
+
+### About stored tokens
 
 A token is stored only after the site returns a real log zip for it. If the
 token is a JWT, its expiry is checked before any request: an expired token
@@ -147,7 +163,6 @@ Always Allow.
 The Keychain keeps the token out of files, but any program running as you can
 still read it with `security find-generic-password -s tjlogs -w`. Treat the
 token like a password and clear it (`tjlogs token clear`) when you are done.
-The same goes for the saved qa password (`tjlogs login clear`).
 
 ## Settings: `config.json` in the install folder
 

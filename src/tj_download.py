@@ -13,8 +13,8 @@ Token, first match wins:
                           so later runs need no -c.
   2. environment          TJ_TOKEN_TRIPJACK / TJ_TOKEN_QA, else TJ_AUTH_TOKEN
                           (or TJ_COOKIE: a full Cookie header copied from the browser)
-  3. auto-login          sites with a "login" entry (qa) whose password was saved
-                          with "tjlogs login qa": a new token is fetched when the
+  3. auto-login          qa only, when sites.qa.login in config.json has a
+                          username and password: a new token is fetched when the
                           stored one is missing or expires within
                           "expiry_warn_minutes" (--login forces a new one)
   4. stored token         macOS Keychain (service "tjlogs", account = site) when
@@ -81,8 +81,8 @@ DEFAULT_CONFIG = {
     "sites": {
         "tripjack": {"base_url": "https://tripjack.com", "auth": "bearer", "token": ""},
         "qa": {"base_url": "https://qa.technogramsolutions.com", "auth": "bearer", "token": "",
-               # Username/password login (password in the Keychain): tjlogs login qa
-               "login": {"path": "/xms/v1/backend", "username": ""}},
+               # Username/password login, qa only. Fill in here or with: tjlogs login
+               "login": {"path": "/xms/v1/backend", "username": "", "password": ""}},
     },
 }
 # Headers the web app sends with its login call.
@@ -92,7 +92,8 @@ LOGIN_HEADERS = {"Content-Type": "application/json", "Accept": "application/json
 
 KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
 TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{20,}")
-B64_RE = re.compile(r"[A-Za-z0-9_=-]+")
+# Only these sites may log in with a username and password.
+LOGIN_SITES = ("qa",)
 stop = threading.Event()
 print_lock = threading.Lock()
 
@@ -204,6 +205,10 @@ def load_config() -> dict:
     sites = {**DEFAULT_CONFIG["sites"], **(cfg.get("sites") or {})}
     merged["sites"] = {s: {**DEFAULT_CONFIG["sites"].get(s, {}), **(v or {})}
                        for s, v in sites.items()}
+    for s, scfg in merged["sites"].items():
+        default_login = DEFAULT_CONFIG["sites"].get(s, {}).get("login")
+        if default_login and isinstance(scfg.get("login"), dict):
+            scfg["login"] = {**default_login, **scfg["login"]}
     merged["watcher"] = {**DEFAULT_CONFIG["watcher"], **(cfg.get("watcher") or {})}
     return merged
 
@@ -363,6 +368,8 @@ def show_config(cfg: dict) -> None:
     shown = json.loads(json.dumps(cfg))
     for site, scfg in shown["sites"].items():
         scfg.pop("token", None)
+        if (scfg.get("login") or {}).get("password"):
+            scfg["login"]["password"] = "(set, hidden)"
         tok = stored_token(cfg, site)
         scfg["token"] = (f"{mask(tok)} in {'Keychain' if use_keychain(cfg) else 'config file'}, "
                          f"{expiry_text(tok)}") if tok else "not set"
@@ -372,37 +379,19 @@ def show_config(cfg: dict) -> None:
 
 # ── Login (username + password, for sites with a "login" entry) ──────────────
 
-def login_account(site: str) -> str:
-    return f"{site}-login"
-
-
 def login_settings(cfg: dict, site: str) -> dict:
+    if site not in LOGIN_SITES:
+        return {}
     return cfg["sites"].get(site, {}).get("login") or {}
 
 
-def stored_password(site: str) -> str:
-    """Password from env TJ_PASSWORD_<SITE>, else the Keychain."""
-    env = os.environ.get(f"TJ_PASSWORD_{site.upper()}", "")
-    if env:
-        return env
-    if not keychain_available():
-        return ""
-    # Kept base64-encoded: passwords may hold characters "security -i" would misread.
-    raw = kc_get(login_account(site))
-    try:
-        return base64.urlsafe_b64decode(raw.encode()).decode("utf-8") if raw else ""
-    except (ValueError, UnicodeDecodeError):
-        return ""
-
-
-def save_password(site: str, password: str) -> None:
-    kc_set(login_account(site), base64.urlsafe_b64encode(password.encode()).decode(), B64_RE)
-
-
 def login_credentials(cfg: dict, site: str):
-    """(username, password) if this site can log in by itself, else None."""
-    user = login_settings(cfg, site).get("username", "").strip()
-    pw = stored_password(site) if user else ""
+    """(username, password) if this site can log in by itself, else None.
+    Read from sites.<site>.login in config.json; env TJ_PASSWORD_<SITE> overrides
+    the password."""
+    lc = login_settings(cfg, site)
+    user = str(lc.get("username", "")).strip()
+    pw = os.environ.get(f"TJ_PASSWORD_{site.upper()}", "") or str(lc.get("password", ""))
     return (user, pw) if user and pw else None
 
 
@@ -451,7 +440,8 @@ def auto_login(cfg: dict, site: str, username: str, password: str) -> str:
         token = login(cfg["sites"][site]["base_url"], lc.get("path", ""), username, password)
     except LoginError as e:
         sys.exit(f"⛔ Login to {site} as {username} failed: {e}\n"
-                 f"   If the password changed, run: tjlogs login {site}")
+                 f"   If the password changed, fix sites.{site}.login in {CONFIG_PATH}\n"
+                 f"   or run: tjlogs login")
     save_token(site, token)
     return token
 
@@ -464,11 +454,8 @@ def expires_soon(token: str, warn_minutes: float) -> bool:
 def setup_login(cfg: dict, site: str) -> None:
     """Ask for username and password, check them by logging in, then store them."""
     lc = login_settings(cfg, site)
-    if not lc:
-        sys.exit(f"Site '{site}' has no login settings (sites.{site}.login in {CONFIG_PATH}).")
-    if not keychain_available():
-        sys.exit("Saving a password needs the macOS Keychain. "
-                 f"Elsewhere, set TJ_PASSWORD_{site.upper()} and sites.{site}.login.username.")
+    if site not in LOGIN_SITES:
+        sys.exit(f"Username/password login is only for: {', '.join(LOGIN_SITES)}.")
     known = lc.get("username", "")
     user = input(f"Username for {site}" + (f" [{known}]" if known else "") + ": ").strip() or known
     if not user:
@@ -480,19 +467,26 @@ def setup_login(cfg: dict, site: str) -> None:
         token = login(cfg["sites"][site]["base_url"], lc.get("path", ""), user, password)
     except LoginError as e:
         sys.exit(f"⛔ Login failed, nothing saved: {e}")
-    fresh = load_config()
-    raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    raw.setdefault("sites", {}).setdefault(site, {}).setdefault(
-        "login", dict(login_settings(fresh, site)))["username"] = user
-    write_private_json(CONFIG_PATH, raw)
-    save_password(site, password)
+    set_login(site, username=user, password=password)
     save_token(site, token)
-    print(f"🔑 Logged in to {site} as {user}. Password saved in the Keychain; "
-          f"new tokens are fetched by themselves. Token {expiry_text(token)}.")
+    print(f"🔑 Logged in to {site} as {user}. Username and password saved in {CONFIG_PATH} "
+          f"(owner-only); new tokens are fetched by themselves. Token {expiry_text(token)}.")
+
+
+def set_login(site: str, **values) -> None:
+    """Update sites.<site>.login in config.json, keeping everything else."""
+    raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    entry = raw.setdefault("sites", {}).setdefault(site, {})
+    entry["login"] = {**DEFAULT_CONFIG["sites"].get(site, {}).get("login", {}),
+                      **(entry.get("login") or {}), **values}
+    write_private_json(CONFIG_PATH, raw)
 
 
 def clear_login(site: str) -> bool:
-    return keychain_available() and kc_delete(login_account(site))
+    had = bool(login_settings(load_config(), site).get("password"))
+    if had:
+        set_login(site, password="")
+    return had
 
 
 # ── Auth ─────────────────────────────────────────────────────────────────────
@@ -928,9 +922,10 @@ def main():
     ap.add_argument("--login", action="store_true", dest="force_login",
                     help="get a new token with the saved username and password first")
     ap.add_argument("--setup-login", action="store_true",
-                    help="ask for the site's username and password, check and save them, and exit")
+                    help="qa: ask for username and password, check them, save them in the "
+                         "config file, and exit")
     ap.add_argument("--clear-login", action="store_true",
-                    help="delete the site's saved password and exit")
+                    help="remove the site's password from the config file and exit")
     ap.add_argument("--ignore-expiry", action="store_true",
                     help="try the download even if the token looks expired")
     ap.add_argument("--init-config", action="store_true",
@@ -1023,7 +1018,7 @@ def main():
         setup_login(cfg, site)
         return
     if args.clear_login:
-        print(f"🗑  Saved password for '{site}' deleted." if clear_login(site)
+        print(f"🗑  Password for '{site}' removed from {CONFIG_PATH}." if clear_login(site)
               else f"No saved password for '{site}'.")
         return
     if args.clear_token:

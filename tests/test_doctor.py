@@ -146,7 +146,7 @@ class DoctorTest(unittest.TestCase):
         cfg["sites"]["qa"]["login"]["username"] = "user@example.com"
         t.write_private_json(t.CONFIG_PATH, cfg)
         r, out = self.check()
-        self.assertTrue(any("no saved password" in x for x in self.levels(r, d.WARN)), out)
+        self.assertTrue(any("no password" in x for x in self.levels(r, d.WARN)), out)
         os.environ["TJ_PASSWORD_QA"] = "s3cret-pass"
         self.addCleanup(os.environ.pop, "TJ_PASSWORD_QA", None)
         r, out = self.check()

@@ -228,8 +228,8 @@ def check_tokens(r: Report, cfg: dict):
                   + (f" (stored token {t.expiry_text(token)})" if token else ""))
             continue
         if t.login_settings(cfg, site).get("username") and not env:
-            r.add(WARN, f"{site}: login username set but no saved password",
-                  f"tjlogs login {site}")
+            r.add(WARN, f"{site}: login username set but no password",
+                  f"add sites.{site}.login.password in {t.CONFIG_PATH}, or run: tjlogs login")
         if not token:
             r.add(INFO, f"{site}: no stored token; you'll be asked for one (or use -c)",
                   f"copy a token, then: tjlogs token {site}")
